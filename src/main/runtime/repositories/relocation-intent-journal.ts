@@ -24,7 +24,12 @@ export type RelocationIntent = {
   chatSessionIds?: string[]
 }
 
-export type RelocationIntentRead = { repoId: string; intent: RelocationIntent | null }
+/** `problem` says why a file named a repo but yielded no usable intent. */
+export type RelocationIntentRead = {
+  repoId: string
+  intent: RelocationIntent | null
+  problem?: string
+}
 
 const fileFor = (repoId: string): string => `${encodeURIComponent(repoId)}.json`
 
@@ -59,7 +64,11 @@ export class RelocationIntentJournal {
     }
   }
 
-  /** An unreadable file still names its repo, so it blocks that repo instead of being skipped. */
+  /**
+   * An unreadable or malformed file still names its repo, so it blocks that repo instead of being
+   * skipped. A directory that cannot be listed names no repo at all, so it throws: admitting
+   * everything because the journal is unreachable would be the silent failure this file exists for.
+   */
   readAll(): RelocationIntentRead[] {
     if (!this.directory) {
       return []
@@ -67,21 +76,84 @@ export class RelocationIntentJournal {
     let names: string[]
     try {
       names = readdirSync(this.directory).filter((name) => name.endsWith('.json'))
-    } catch {
-      return []
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return []
+      }
+      throw new Error(
+        `relocation_journal_unreadable: cannot list ${this.directory}: ${describeFailure(error)}`,
+        { cause: error }
+      )
     }
     return names.map((name) => {
-      const repoId = decodeURIComponent(name.slice(0, -'.json'.length))
+      const stem = name.slice(0, -'.json'.length)
+      const repoId = safeDecode(stem)
       try {
-        return {
-          repoId,
-          intent: JSON.parse(readFileSync(join(this.directory!, name), 'utf8')) as RelocationIntent
-        }
-      } catch {
-        return { repoId, intent: null }
+        const parsed: unknown = JSON.parse(readFileSync(join(this.directory!, name), 'utf8'))
+        const problem = intentSchemaProblem(parsed, repoId)
+        return problem
+          ? { repoId, intent: null, problem: `invalid schema: ${problem}` }
+          : { repoId, intent: parsed as RelocationIntent }
+      } catch (error) {
+        return { repoId, intent: null, problem: `unreadable: ${describeFailure(error)}` }
       }
     })
   }
+}
+
+const describeFailure = (error: unknown): string => {
+  const code = (error as NodeJS.ErrnoException).code
+  return `${code ? `${code} ` : ''}${error instanceof Error ? error.message : String(error)}`
+}
+
+const safeDecode = (stem: string): string => {
+  try {
+    return decodeURIComponent(stem)
+  } catch {
+    return stem
+  }
+}
+
+const isStringPair = (value: unknown): boolean =>
+  Array.isArray(value) &&
+  value.length === 2 &&
+  typeof value[0] === 'string' &&
+  typeof value[1] === 'string'
+
+function intentSchemaProblem(value: unknown, repoId: string): string | null {
+  if (typeof value !== 'object' || value === null) {
+    return 'not an object'
+  }
+  const intent = value as Record<string, unknown>
+  if (intent.repoId !== repoId) {
+    return `repoId ${JSON.stringify(intent.repoId)} differs from its file name ${JSON.stringify(repoId)}`
+  }
+  if (typeof intent.oldPath !== 'string') {
+    return 'oldPath is not a string'
+  }
+  if (
+    !Array.isArray(intent.roots) ||
+    !intent.roots.every(
+      (root) =>
+        typeof root === 'object' &&
+        root !== null &&
+        typeof (root as { from?: unknown }).from === 'string' &&
+        typeof (root as { to?: unknown }).to === 'string'
+    )
+  ) {
+    return 'roots is not a list of {from, to} strings'
+  }
+  if (!Array.isArray(intent.worktreeIdEntries) || !intent.worktreeIdEntries.every(isStringPair)) {
+    return 'worktreeIdEntries is not a list of [oldId, newId] string pairs'
+  }
+  if (
+    intent.chatSessionIds !== undefined &&
+    (!Array.isArray(intent.chatSessionIds) ||
+      !intent.chatSessionIds.every((id) => typeof id === 'string'))
+  ) {
+    return 'chatSessionIds is not a list of strings'
+  }
+  return null
 }
 
 /** Beside the profile state; null before the data path exists (nothing to persist next to). */
@@ -98,14 +170,14 @@ export function blockInterruptedRelocations(
   journal: RelocationIntentJournal,
   register: (repoId: string, intent: RelocationIntent | null) => void
 ): void {
-  for (const { repoId, intent } of journal.readAll()) {
+  for (const { repoId, intent, problem } of journal.readAll()) {
     const ids = (intent?.worktreeIdEntries ?? []).flat()
     if (!relocationAdmissionFence.get(repoId)) {
       relocationAdmissionFence.acquire(repoId, ids)
     }
     relocationAdmissionFence.block(
       repoId,
-      `A relocation of repo ${repoId} from ${intent?.oldPath ?? 'an unknown path'} was cut short by a restart; profile, Run links and chats may hold different workspace ids, so admissions stay blocked.`
+      `A relocation of repo ${repoId} from ${intent?.oldPath ?? 'an unknown path'} was cut short by a restart${problem ? ` (its journal file is ${problem})` : ''}; profile, Run links and chats may hold different workspace ids, so admissions stay blocked.`
     )
     register(repoId, intent)
   }

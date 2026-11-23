@@ -44,7 +44,11 @@ export const relocationAdmissionFence = {
   /** Throws while `workspaceId` belongs to a relocation in flight or blocked. */
   assertAdmitted(workspaceId: string): void {
     for (const entry of entries.values()) {
-      if (entry.workspaceIds.has(workspaceId)) {
+      // A blocked repo may hold ids no one recorded (unreadable journal), so it fences the whole repo.
+      if (
+        entry.workspaceIds.has(workspaceId) ||
+        (entry.state === 'blocked' && workspaceId.startsWith(`${entry.repoId}::`))
+      ) {
         throw new Error(
           `relocation_${entry.state === 'blocked' ? 'blocked' : 'in_progress'}:${workspaceId}: ${entry.cause}`
         )

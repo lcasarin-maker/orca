@@ -45,3 +45,26 @@ it('blocks a repo again from its intent, and also from an intent it cannot read'
   expect(registered).toEqual([['repo/1', null]])
   expect(relocationAdmissionFence.get('repo/1')?.state).toBe('blocked')
 })
+
+it('fences the whole named repo for an unreadable or malformed intent, and no other repo', () => {
+  const journal = new RelocationIntentJournal(directory)
+  const file = join(directory, `${encodeURIComponent('repo/1')}.json`)
+  for (const content of ['{ not json', '{"repoId":"repo/1"}']) {
+    writeFileSync(file, content)
+    blockInterruptedRelocations(journal, () => {})
+    for (const id of ['repo/1::/old', 'repo/1::/new']) {
+      expect(() => relocationAdmissionFence.assertAdmitted(id)).toThrow(/relocation_blocked/)
+    }
+    expect(() => relocationAdmissionFence.assertAdmitted('repo/2::/other')).not.toThrow()
+    relocationAdmissionFence.release('repo/1')
+  }
+  expect(journal.readAll()[0]?.problem).toMatch(/^invalid schema: oldPath is not a string/)
+})
+
+it('fails loudly when the journal directory cannot be listed', () => {
+  const notADirectory = join(directory, 'file')
+  writeFileSync(notADirectory, '')
+  expect(() => new RelocationIntentJournal(notADirectory).readAll()).toThrow(
+    /relocation_journal_unreadable:.*ENOTDIR/
+  )
+})
