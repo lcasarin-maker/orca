@@ -24,6 +24,7 @@ import { releaseWslStoppedWorktreeRescan } from '../../../wsl/discovery/wsl-stop
 import { hydrateRepo as hydrateRepoOperation } from '../../tracking-repos/repo-hydration'
 import { RepoUpdatePersistenceOperations } from '../../tracking-repos/repo-update-operations'
 import { ProjectHostSetupPersistenceOperations } from '../../tracking-repos/project-host-setup-update'
+import { migrateWorktreeMetadataLocator } from '../worktree-metadata/worktree-identity-metadata'
 import {
   bumpLocalWorktreeScanGeneration,
   retireLocalWorktreeScanGeneration
@@ -259,8 +260,12 @@ export function getProjectHostSetupOperations(
     new ProjectHostSetupPersistenceOperations({
       state: owner[repoLifecycleOperationsContext].runtime.state,
       updateRepo: (target, updates) => owner.updateRepo(target, updates),
-      scheduleSave: () =>
-        scheduleSave(owner[repoLifecycleOperationsContext].scheduling, ['projectHostSetups'])
+      scheduleSave: (domains) =>
+        scheduleSave(
+          owner[repoLifecycleOperationsContext].scheduling,
+          domains ?? ['projectHostSetups']
+        ),
+      migrateWorktreeLocator: migrateWorktreeMetadataLocator
     })
   return owner[repoLifecycleOperationsContext].runtime.projectHostSetupOperations
 }

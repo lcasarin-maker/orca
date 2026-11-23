@@ -275,7 +275,9 @@ export abstract class OrcaRuntimeWithPreservedBranchCleanup extends RuntimeAgent
     countLiveTerminalsForRepo: (repo) =>
       countRepoTerminalsNotKnownExited(repo, this.ptysById.values(), (ptyId) =>
         this.isPtyKnownExited(ptyId)
-      )
+      ),
+    getOrchestrationDb: () => this.getExistingOrchestrationDb(),
+    listAgentSessionRecords: async () => (await this.openAgentSessionRecordStore()).listRecords()
   })
 
   protected readonly projectGroups = new RuntimeProjectGroupController({

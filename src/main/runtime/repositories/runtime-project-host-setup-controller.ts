@@ -30,6 +30,11 @@ import { runWorktreeChangeInvalidators } from '../../ipc/worktrees/listing/workt
 import { prepareLocalWorktreeRootForRepo } from '../../workspaces/creation/worktree-root-preparation'
 import { updateProjectHostSetupWithProvenKind } from '../../workspaces/catalog/folder-repo-git-conversion'
 import type { RuntimeStore } from '../construction/runtime-store-contract'
+import {
+  ProjectSetupRelocation,
+  type RelocationLinkDependencies
+} from './runtime-project-setup-relocation'
+import type { RelocationStoreAccess } from './runtime-project-relocation-links'
 import { readAllWorktreeMetaForRepo } from '../../persistence/host-qualified-worktree-meta'
 import { readCurrentGitRemoteIdentity } from '../../workspaces/catalog/repo-git-remote-identity'
 import {
@@ -50,16 +55,18 @@ import {
   type ProjectHostSetupTarget
 } from '../../../shared/project/host-setup/project-host-setup-target'
 
-type RuntimeProjectHostSetupDependencies = RepositoryMetadataOwner & {
-  getStore: () => RuntimeStore | null
-  listRepos: () => Repo[]
-  addRepo: (path: string, kind: 'folder' | 'git', hostId: ExecutionHostId) => Promise<Repo>
-  cloneRepo: (args: ProjectHostSetupCloneArgs) => Promise<Repo>
-  invalidateResolvedWorktrees: () => void
-  invalidateWorktreeScan: (repoId: string) => void
-  notifyReposChanged: () => void
-  countLiveTerminalsForRepo: (repo: Repo) => number
-}
+type RuntimeProjectHostSetupDependencies = RepositoryMetadataOwner &
+  RelocationLinkDependencies &
+  RelocationStoreAccess & {
+    getStore: () => RuntimeStore | null
+    listRepos: () => Repo[]
+    addRepo: (path: string, kind: 'folder' | 'git', hostId: ExecutionHostId) => Promise<Repo>
+    cloneRepo: (args: ProjectHostSetupCloneArgs) => Promise<Repo>
+    invalidateResolvedWorktrees: () => void
+    invalidateWorktreeScan: (repoId: string) => void
+    notifyReposChanged: () => void
+    countLiveTerminalsForRepo: (repo: Repo) => number
+  }
 
 // cloneRepo runs locally; accepting SSH would register the client's checkout as a remote repo.
 function assertCloneHostIsSupported(hostId: ExecutionHostId | null | undefined): void {
@@ -76,7 +83,14 @@ function sshTargetNotServedError(connectionId: string): SshHostNotServedError {
 }
 
 export class RuntimeProjectHostSetupController {
-  constructor(private readonly deps: RuntimeProjectHostSetupDependencies) {}
+  private readonly relocation: ProjectSetupRelocation
+
+  constructor(private readonly deps: RuntimeProjectHostSetupDependencies) {
+    this.relocation = new ProjectSetupRelocation({
+      ...deps,
+      listSetups: () => this.listSetups()
+    })
+  }
 
   listProjects(): Project[] {
     return this.deps.getStore()?.getProjects?.() ?? []
@@ -178,8 +192,12 @@ export class RuntimeProjectHostSetupController {
   private async finishSetupUpdate(
     store: RuntimeStore,
     updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
-    args: ProjectHostSetupUpdateArgs
+    rawArgs: ProjectHostSetupUpdateArgs
   ): Promise<ProjectHostSetupUpdateResult> {
+    const { args, relocation } = this.relocation.prepare(store, rawArgs)
+    if (relocation) {
+      await this.relocation.assertSafe(relocation)
+    }
     const result = await updateProjectHostSetupWithProvenKind(
       store,
       (setupArgs) => {
@@ -191,6 +209,9 @@ export class RuntimeProjectHostSetupController {
     )
     if (!result) {
       throw new Error(`Project host setup not found: ${args.setupId}`)
+    }
+    if (relocation && result.repo && result.repo.path !== relocation.oldPath) {
+      await this.relocation.commit(store, updateProjectHostSetup, args, relocation)
     }
     if ('worktreeBasePath' in args.updates && result.repo) {
       void prepareLocalWorktreeRootForRepo(store, result.repo)
