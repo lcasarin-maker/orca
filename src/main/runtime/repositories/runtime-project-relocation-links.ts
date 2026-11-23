@@ -9,6 +9,8 @@ import {
 import type { RelocationLinkDependencies } from './runtime-project-setup-relocation'
 
 export type RelocationStoreAccess = {
+  /** Where relocation intents survive a restart; defaults beside the profile state. */
+  relocationIntentDirectory?: string | null
   getOrchestrationDb?: () => { db: Database } | null
   /** The host's chat record store; chats are inspected and re-pointed through its public commands. */
   openAgentSessionRecordStore?: () => Promise<

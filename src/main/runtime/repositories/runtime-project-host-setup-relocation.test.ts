@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { closeTestStores, createStore, testState } from '../../persistence/persistence-test-harness'
@@ -75,6 +75,7 @@ let db: Database
 // The real chat record store (own worker and journal database), seeded with one settled chat.
 let chatStore: AgentSessionRecordStore
 const chatDirectory = (): string => join(testState.dir, 'chats')
+const intentDirectory = (): string => join(testState.dir, 'relocation-intents')
 const chatAt = (workspaceId: string): AgentSessionExecutionLocation => ({
   executionHostId: 'local',
   wslDistro: null,
@@ -104,6 +105,7 @@ function makeController(
     enqueueRepositoryMetadata: vi.fn(),
     resolveRepositoryMetadata: vi.fn().mockResolvedValue(true),
     countLiveTerminalsForRepo: () => 0,
+    relocationIntentDirectory: intentDirectory(),
     runLinks: {
       assertNoLiveWorkers: (worktreeIdMap) =>
         assertNoLiveWorkersInRelocation(db, { worktreeIdMap }),
@@ -464,6 +466,57 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
       expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
       expect(chatWorkspace()).toBe(MAIN_OLD)
       expect(await journal()).toEqual(before)
+    })
+  })
+
+  describe('after a restart in the middle of a move', () => {
+    it('keeps admission blocked and reverts the interrupted move deterministically', async () => {
+      let healed = false
+      vi.spyOn(store, 'flushPendingOrThrowAsync').mockRejectedValueOnce(new Error('disk full'))
+      const interrupted = makeController(store, {
+        openAgentSessionRecordStore: async () => ({
+          listRecords: () => chatStore.listRecords(),
+          relocateWorkspaces: async (host, moves, ids) => {
+            if (moves[0][0] === MAIN_NEW && !healed) {
+              throw new Error('journal writer down')
+            }
+            return chatStore.relocateWorkspaces(host, moves, ids)
+          }
+        })
+      })
+      await expect(
+        interrupted.updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow(/relocation_blocked/)
+      expect(readdirSync(intentDirectory())).toHaveLength(1)
+
+      // The process dies here: memory is gone, the chat move is durable, the profile is not.
+      relocationAdmissionFence.release('repo-1')
+      await closeTestAgentSessionRecordStores()
+      await closeTestStores()
+      store = createStore()
+      chatStore = await openTestAgentSessionRecordStore(chatDirectory())
+      expect(repoPath(store)).toBe(OLD)
+      expect(chatWorkspace()).toBe(MAIN_NEW)
+
+      const restarted = makeController(store)
+      for (const id of [MAIN_OLD, MAIN_NEW]) {
+        await expect(reserveTestChat(chatStore, 'chat-after-restart', chatAt(id))).rejects.toThrow(
+          /relocation_blocked:.*cut short by a restart/s
+        )
+      }
+      await expect(
+        restarted.updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow(/relocation_blocked/)
+
+      healed = true
+      await restarted.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
+
+      expect(chatWorkspace()).toBe(MAIN_OLD)
+      expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+      expect(readdirSync(intentDirectory())).toEqual([])
+      await expect(
+        reserveTestChat(chatStore, 'chat-after-recovery', chatAt(MAIN_NEW))
+      ).resolves.toBeDefined()
     })
   })
 

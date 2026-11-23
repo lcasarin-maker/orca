@@ -14,6 +14,11 @@ import {
 } from './runtime-project-relocation-links'
 import type { RuntimeStore } from '../construction/runtime-store-contract'
 import { relocationAdmissionFence } from '../relocation-admission-fence'
+import {
+  blockInterruptedRelocations,
+  defaultRelocationIntentDirectory,
+  RelocationIntentJournal
+} from './relocation-intent-journal'
 import { readAllWorktreeMetaForRepo } from '../../persistence/host-qualified-worktree-meta'
 import {
   mapRelocatedWorktreeIds,
@@ -79,6 +84,7 @@ type ProjectSetupRelocationDependencies = RelocationLinkDependencies &
 export class ProjectSetupRelocation {
   private readonly deps: ProjectSetupRelocationDependencies
   private readonly blocked = new Map<string, BlockedRelocation>()
+  private readonly intents: RelocationIntentJournal
 
   constructor(deps: ProjectSetupRelocationDependencies) {
     // Explicit links win (tests); otherwise they come from the runtime's own stores.
@@ -88,6 +94,25 @@ export class ProjectSetupRelocation {
       runLinks: deps.runLinks ?? links.runLinks,
       chats: deps.chats ?? links.chats
     }
+    this.intents = new RelocationIntentJournal(
+      deps.relocationIntentDirectory === undefined
+        ? defaultRelocationIntentDirectory()
+        : deps.relocationIntentDirectory
+    )
+    blockInterruptedRelocations(this.intents, (repoId, intent) => {
+      if (intent) {
+        this.blocked.set(repoId, {
+          args: intent.args as ProjectHostSetupUpdateArgs,
+          relocation: {
+            repoId,
+            oldPath: intent.oldPath,
+            roots: intent.roots,
+            worktreeIdMap: new Map(intent.worktreeIdEntries),
+            chatSessionIds: intent.chatSessionIds
+          }
+        })
+      }
+    })
   }
 
   /** Strips caller-supplied relocation roots and, for a repo-backed path change, adds the proven ones. */
@@ -187,8 +212,11 @@ export class ProjectSetupRelocation {
     }
     const ids = [...relocation.worktreeIdMap.keys(), ...relocation.worktreeIdMap.values()]
     relocationAdmissionFence.acquire(relocation.repoId, ids)
+    this.persistIntent(args, relocation)
     try {
       await this.assertSafe(relocation)
+      // The inspected chats are now known: a restart reverts exactly those.
+      this.persistIntent(args, relocation)
       const result = await apply(args)
       if (result?.repo && result.repo.path !== relocation.oldPath) {
         await this.commit(store, updateProjectHostSetup, args, relocation)
@@ -197,8 +225,20 @@ export class ProjectSetupRelocation {
     } finally {
       if (!this.blocked.has(relocation.repoId)) {
         relocationAdmissionFence.release(relocation.repoId)
+        this.intents.clear(relocation.repoId)
       }
     }
+  }
+
+  private persistIntent(args: ProjectHostSetupUpdateArgs, relocation: PendingRelocation): void {
+    this.intents.write({
+      repoId: relocation.repoId,
+      args,
+      oldPath: relocation.oldPath,
+      roots: relocation.roots,
+      worktreeIdEntries: [...relocation.worktreeIdMap],
+      chatSessionIds: relocation.chatSessionIds
+    })
   }
 
   /** A blocked repo accepts only the request that recovers it: its old path. */
@@ -224,6 +264,7 @@ export class ProjectSetupRelocation {
     }
     this.blocked.delete(repoId)
     relocationAdmissionFence.release(repoId)
+    this.intents.clear(repoId)
   }
 
   /** Run links, chat links, then the durable save; a failure of any step reverts them all. */
