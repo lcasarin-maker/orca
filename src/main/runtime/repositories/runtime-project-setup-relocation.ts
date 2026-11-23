@@ -17,7 +17,8 @@ import { relocationAdmissionFence } from '../relocation-admission-fence'
 import {
   blockInterruptedRelocations,
   defaultRelocationIntentDirectory,
-  RelocationIntentJournal
+  RelocationIntentJournal,
+  type RelocationIntent
 } from './relocation-intent-journal'
 import { readAllWorktreeMetaForRepo } from '../../persistence/host-qualified-worktree-meta'
 import {
@@ -99,20 +100,37 @@ export class ProjectSetupRelocation {
         ? defaultRelocationIntentDirectory()
         : deps.relocationIntentDirectory
     )
-    blockInterruptedRelocations(this.intents, (repoId, intent) => {
-      if (intent) {
-        this.blocked.set(repoId, {
-          args: intent.args as ProjectHostSetupUpdateArgs,
-          relocation: {
-            repoId,
-            oldPath: intent.oldPath,
-            roots: intent.roots,
-            worktreeIdMap: new Map(intent.worktreeIdEntries),
-            chatSessionIds: intent.chatSessionIds
-          }
-        })
-      }
-    })
+    this.rescanIntents()
+  }
+
+  /** Rebuilds the fence from the journal; run again after fixing whatever kept it unreadable. */
+  rescanIntents(): void {
+    blockInterruptedRelocations(this.intents, (repoId, intent) => this.adopt(repoId, intent))
+  }
+
+  private adopt(repoId: string, intent: RelocationIntent | null): void {
+    if (intent) {
+      this.blocked.set(repoId, {
+        args: intent.args as ProjectHostSetupUpdateArgs,
+        relocation: {
+          repoId,
+          oldPath: intent.oldPath,
+          roots: intent.roots,
+          worktreeIdMap: new Map(intent.worktreeIdEntries),
+          chatSessionIds: intent.chatSessionIds
+        }
+      })
+    }
+  }
+
+  /**
+   * Recovers a repo whose journal file cannot be trusted, from an operator-supplied intent that
+   * passes the same validation. The repo stays blocked either way; once restored, asking for the
+   * old path reverts it. The broken file is quarantined, not deleted.
+   */
+  restoreIntent(repoId: string, suppliedFile: string): void {
+    this.intents.restore(repoId, suppliedFile)
+    this.rescanIntents()
   }
 
   /** Strips caller-supplied relocation roots and, for a repo-backed path change, adds the proven ones. */
@@ -212,11 +230,11 @@ export class ProjectSetupRelocation {
     }
     const ids = [...relocation.worktreeIdMap.keys(), ...relocation.worktreeIdMap.values()]
     relocationAdmissionFence.acquire(relocation.repoId, ids)
-    this.persistIntent(args, relocation)
     try {
+      this.intents.writeMove(args, relocation)
       await this.assertSafe(relocation)
       // The inspected chats are now known: a restart reverts exactly those.
-      this.persistIntent(args, relocation)
+      this.intents.writeMove(args, relocation)
       const result = await apply(args)
       if (result?.repo && result.repo.path !== relocation.oldPath) {
         await this.commit(store, updateProjectHostSetup, args, relocation)
@@ -230,17 +248,6 @@ export class ProjectSetupRelocation {
     }
   }
 
-  private persistIntent(args: ProjectHostSetupUpdateArgs, relocation: PendingRelocation): void {
-    this.intents.write({
-      repoId: relocation.repoId,
-      args,
-      oldPath: relocation.oldPath,
-      roots: relocation.roots,
-      worktreeIdEntries: [...relocation.worktreeIdMap],
-      chatSessionIds: relocation.chatSessionIds
-    })
-  }
-
   /** A blocked repo accepts only the request that recovers it: its old path. */
   private async recoverBlocked(
     store: RuntimeStore,
@@ -248,8 +255,16 @@ export class ProjectSetupRelocation {
     repoId: string | undefined,
     requestedPath: string | undefined
   ): Promise<void> {
-    const blocked = repoId === undefined ? undefined : this.blocked.get(repoId)
-    if (!repoId || !blocked || requestedPath === undefined) {
+    if (!repoId || requestedPath === undefined) {
+      return
+    }
+    const blocked = this.blocked.get(repoId)
+    if (!blocked) {
+      // A fence with no recorded authority (unreadable journal) cannot be reverted: say why.
+      const held = relocationAdmissionFence.get(repoId)
+      if (held?.state === 'blocked') {
+        throw new Error(`relocation_blocked: ${held.cause}`)
+      }
       return
     }
     const { oldPath } = blocked.relocation

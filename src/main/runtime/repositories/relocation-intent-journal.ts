@@ -7,8 +7,10 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  writeFileSync,
   writeSync
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { getDataFile } from '../../persistence/loading-store/user-data-path'
 import { relocationAdmissionFence } from '../relocation-admission-fence'
@@ -29,6 +31,22 @@ export type RelocationIntentRead = {
   repoId: string
   intent: RelocationIntent | null
   problem?: string
+  /** The journal file that was read, so a diagnosis can name it. */
+  file?: string
+  /** Other repos the file claims, fenced too: its name and its content disagree about the owner. */
+  relatedRepoIds?: string[]
+}
+
+/** The journal directory cannot be listed, so no repo can be named: admission stays closed as a whole. */
+export class RelocationJournalUnlistableError extends Error {
+  constructor(
+    readonly directory: string,
+    cause: unknown
+  ) {
+    super(`relocation_journal_unreadable: cannot list ${directory}: ${describeFailure(cause)}`, {
+      cause
+    })
+  }
 }
 
 const fileFor = (repoId: string): string => `${encodeURIComponent(repoId)}.json`
@@ -45,6 +63,11 @@ export class RelocationIntentJournal {
     if (!this.directory) {
       return
     }
+    // Refuse before any store changes a file that would read back as invalid.
+    const problem = intentSchemaProblem(intent, intent.repoId)
+    if (problem) {
+      throw new Error(`relocation_intent_invalid: ${problem}`)
+    }
     mkdirSync(this.directory, { recursive: true })
     const target = join(this.directory, fileFor(intent.repoId))
     const temporary = `${target}.${process.pid}.tmp`
@@ -56,6 +79,28 @@ export class RelocationIntentJournal {
       closeSync(fd)
     }
     renameSync(temporary, target)
+  }
+
+  /** The prepared move as the intent a restart needs to revert it. */
+  writeMove(
+    args: unknown,
+    move: {
+      repoId: string
+      oldPath: string
+      roots: { from: string; to: string }[]
+      worktreeIdMap: Map<string, string>
+      chatSessionIds?: string[]
+    }
+  ): void {
+    const { repoId, oldPath, roots, chatSessionIds } = move
+    this.write({
+      repoId,
+      args,
+      oldPath,
+      roots,
+      worktreeIdEntries: [...move.worktreeIdMap],
+      chatSessionIds
+    })
   }
 
   clear(repoId: string): void {
@@ -80,24 +125,76 @@ export class RelocationIntentJournal {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return []
       }
-      throw new Error(
-        `relocation_journal_unreadable: cannot list ${this.directory}: ${describeFailure(error)}`,
-        { cause: error }
-      )
+      throw new RelocationJournalUnlistableError(this.directory, error)
     }
     return names.map((name) => {
-      const stem = name.slice(0, -'.json'.length)
-      const repoId = safeDecode(stem)
+      const repoId = safeDecode(name.slice(0, -'.json'.length))
+      const file = join(this.directory!, name)
       try {
-        const parsed: unknown = JSON.parse(readFileSync(join(this.directory!, name), 'utf8'))
+        const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
         const problem = intentSchemaProblem(parsed, repoId)
-        return problem
-          ? { repoId, intent: null, problem: `invalid schema: ${problem}` }
-          : { repoId, intent: parsed as RelocationIntent }
+        if (!problem) {
+          return { repoId, file, intent: parsed as RelocationIntent }
+        }
+        const claimed = (parsed as { repoId?: unknown } | null)?.repoId
+        return {
+          repoId,
+          file,
+          intent: null,
+          problem: `invalid schema: ${problem}`,
+          relatedRepoIds:
+            typeof claimed === 'string' && claimed && claimed !== repoId ? [claimed] : []
+        }
       } catch (error) {
-        return { repoId, intent: null, problem: `unreadable: ${describeFailure(error)}` }
+        return { repoId, file, intent: null, problem: `unreadable: ${describeFailure(error)}` }
       }
     })
+  }
+
+  /**
+   * Moves a journal file that cannot be trusted aside, never deleting it, with the hash of what was
+   * moved so the evidence stays checkable. Returns where it went.
+   */
+  quarantine(repoId: string): string | null {
+    if (!this.directory) {
+      return null
+    }
+    const source = join(this.directory, fileFor(repoId))
+    let bytes: Buffer
+    try {
+      bytes = readFileSync(source)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null
+      }
+      throw error
+    }
+    const folder = join(this.directory, 'quarantine')
+    mkdirSync(folder, { recursive: true })
+    const destination = join(folder, `${fileFor(repoId)}.${Date.now()}.rejected`)
+    writeFileSync(
+      `${destination}.sha256`,
+      `${createHash('sha256').update(bytes).digest('hex')}  ${source}\n`
+    )
+    renameSync(source, destination)
+    return destination
+  }
+
+  /**
+   * Installs an operator-supplied intent for a repo whose own file cannot be trusted. The supplied
+   * file must pass the same strict validation and name this repo; only then is the broken file
+   * quarantined and the validated one written. Any failure leaves everything as it was.
+   */
+  restore(repoId: string, suppliedFile: string): RelocationIntent {
+    const parsed: unknown = JSON.parse(readFileSync(suppliedFile, 'utf8'))
+    const problem = intentSchemaProblem(parsed, repoId)
+    if (problem) {
+      throw new Error(`relocation_restore_refused: ${suppliedFile} is invalid: ${problem}`)
+    }
+    const intent = parsed as RelocationIntent
+    this.quarantine(repoId)
+    this.write(intent)
+    return intent
   }
 }
 
@@ -114,47 +211,52 @@ const safeDecode = (stem: string): string => {
   }
 }
 
-const isStringPair = (value: unknown): boolean =>
-  Array.isArray(value) &&
-  value.length === 2 &&
-  typeof value[0] === 'string' &&
-  typeof value[1] === 'string'
+const isText = (value: unknown): value is string => typeof value === 'string' && value !== ''
 
-function intentSchemaProblem(value: unknown, repoId: string): string | null {
-  if (typeof value !== 'object' || value === null) {
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** The one definition of a usable intent: what is written must pass it, and so must what is read. */
+export function intentSchemaProblem(value: unknown, repoId: string): string | null {
+  if (!isPlainObject(value)) {
     return 'not an object'
   }
-  const intent = value as Record<string, unknown>
-  if (intent.repoId !== repoId) {
-    return `repoId ${JSON.stringify(intent.repoId)} differs from its file name ${JSON.stringify(repoId)}`
+  if (value.repoId !== repoId || !isText(repoId)) {
+    return `repoId ${JSON.stringify(value.repoId)} differs from its file name ${JSON.stringify(repoId)}`
   }
-  if (typeof intent.oldPath !== 'string') {
-    return 'oldPath is not a string'
+  if (!isText(value.oldPath)) {
+    return 'oldPath is not a non-empty string'
   }
+  const args = value.args
+  if (!isPlainObject(args) || !isText(args.setupId) || !isPlainObject(args.updates)) {
+    return 'args is not a setup update with a setupId and updates'
+  }
+  if (args.hostId !== undefined && !isText(args.hostId)) {
+    return 'args.hostId is not a non-empty string'
+  }
+  if (!Array.isArray(value.roots) || !value.roots.every(isRoot)) {
+    return 'roots is not a list of {from, to} non-empty strings'
+  }
+  const ownId = (id: unknown): boolean => isText(id) && id.startsWith(`${repoId}::`)
   if (
-    !Array.isArray(intent.roots) ||
-    !intent.roots.every(
-      (root) =>
-        typeof root === 'object' &&
-        root !== null &&
-        typeof (root as { from?: unknown }).from === 'string' &&
-        typeof (root as { to?: unknown }).to === 'string'
+    !Array.isArray(value.worktreeIdEntries) ||
+    !value.worktreeIdEntries.every(
+      (entry) => Array.isArray(entry) && entry.length === 2 && entry.every(ownId)
     )
   ) {
-    return 'roots is not a list of {from, to} strings'
-  }
-  if (!Array.isArray(intent.worktreeIdEntries) || !intent.worktreeIdEntries.every(isStringPair)) {
-    return 'worktreeIdEntries is not a list of [oldId, newId] string pairs'
+    return `worktreeIdEntries is not a list of [oldId, newId] pairs of ids prefixed ${repoId}::`
   }
   if (
-    intent.chatSessionIds !== undefined &&
-    (!Array.isArray(intent.chatSessionIds) ||
-      !intent.chatSessionIds.every((id) => typeof id === 'string'))
+    value.chatSessionIds !== undefined &&
+    (!Array.isArray(value.chatSessionIds) || !value.chatSessionIds.every(isText))
   ) {
-    return 'chatSessionIds is not a list of strings'
+    return 'chatSessionIds is not a list of non-empty strings'
   }
   return null
 }
+
+const isRoot = (root: unknown): boolean =>
+  isPlainObject(root) && isText(root.from) && isText(root.to)
 
 /** Beside the profile state; null before the data path exists (nothing to persist next to). */
 export function defaultRelocationIntentDirectory(): string | null {
@@ -165,20 +267,42 @@ export function defaultRelocationIntentDirectory(): string | null {
   }
 }
 
-/** Turns every leftover intent back into a blocked fence, naming the interrupted move. */
+/**
+ * Turns every leftover intent back into a blocked fence, naming the interrupted move. A journal that
+ * cannot be listed closes admission for every repo instead (the runtime still starts, and says why);
+ * running this again after the cause is fixed lifts that and fences by repo.
+ */
 export function blockInterruptedRelocations(
   journal: RelocationIntentJournal,
   register: (repoId: string, intent: RelocationIntent | null) => void
 ): void {
-  for (const { repoId, intent, problem } of journal.readAll()) {
-    const ids = (intent?.worktreeIdEntries ?? []).flat()
-    if (!relocationAdmissionFence.get(repoId)) {
-      relocationAdmissionFence.acquire(repoId, ids)
+  relocationAdmissionFence.releaseAll()
+  let reads: RelocationIntentRead[]
+  try {
+    reads = journal.readAll()
+  } catch (error) {
+    if (error instanceof RelocationJournalUnlistableError) {
+      relocationAdmissionFence.blockAll(
+        `${error.message}. Admissions stay closed for every repo until the directory is readable; fix it, then restart or rescan relocation intents.`
+      )
+      return
     }
-    relocationAdmissionFence.block(
-      repoId,
-      `A relocation of repo ${repoId} from ${intent?.oldPath ?? 'an unknown path'} was cut short by a restart${problem ? ` (its journal file is ${problem})` : ''}; profile, Run links and chats may hold different workspace ids, so admissions stay blocked.`
-    )
+    throw error
+  }
+  for (const { repoId, intent, problem, file, relatedRepoIds } of reads) {
+    const ids = (intent?.worktreeIdEntries ?? []).flat()
+    const how = problem
+      ? ` Its journal file ${file ?? ''} is ${problem}. With a validated copy of the intent, restore it (restoreIntent, docs/relocation-intent-recovery.md); the broken file is quarantined, never deleted.`
+      : ''
+    for (const fenced of [repoId, ...(relatedRepoIds ?? [])]) {
+      if (!relocationAdmissionFence.get(fenced)) {
+        relocationAdmissionFence.acquire(fenced, fenced === repoId ? ids : [])
+      }
+      relocationAdmissionFence.block(
+        fenced,
+        `A relocation of repo ${fenced} from ${intent?.oldPath ?? 'an unknown path'} was cut short by a restart; profile, Run links and chats may hold different workspace ids, so admissions stay blocked.${how}`
+      )
+    }
     register(repoId, intent)
   }
 }

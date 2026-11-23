@@ -1,7 +1,16 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { closeTestStores, createStore, testState } from '../../persistence/persistence-test-harness'
@@ -166,6 +175,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   relocationAdmissionFence.release('repo-1')
+  relocationAdmissionFence.releaseAll()
   db.close()
   await closeTestAgentSessionRecordStores()
   await closeTestStores()
@@ -516,6 +526,66 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
       expect(readdirSync(intentDirectory())).toEqual([])
       await expect(
         reserveTestChat(chatStore, 'chat-after-recovery', chatAt(MAIN_NEW))
+      ).resolves.toBeDefined()
+    })
+  })
+
+  describe('when the interrupted move left an unreadable journal file', () => {
+    it('stays blocked with a diagnosis, then reverts after a validated restore', async () => {
+      vi.spyOn(store, 'flushPendingOrThrowAsync').mockRejectedValueOnce(new Error('disk full'))
+      let healed = false
+      const interrupted = makeController(store, {
+        openAgentSessionRecordStore: async () => ({
+          listRecords: () => chatStore.listRecords(),
+          relocateWorkspaces: async (host, moves, ids) => {
+            if (moves[0][0] === MAIN_NEW && !healed) {
+              throw new Error('journal writer down')
+            }
+            return chatStore.relocateWorkspaces(host, moves, ids)
+          }
+        })
+      })
+      await expect(
+        interrupted.updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow(/relocation_blocked/)
+      const file = join(intentDirectory(), readdirSync(intentDirectory())[0]!)
+      const backup = join(testState.dir, 'operator-copy.json')
+      copyFileSync(file, backup)
+      writeFileSync(file, '{ truncated')
+
+      relocationAdmissionFence.release('repo-1')
+      await closeTestAgentSessionRecordStores()
+      await closeTestStores()
+      store = createStore()
+      chatStore = await openTestAgentSessionRecordStore(chatDirectory())
+      const restarted = makeController(store)
+
+      await expect(
+        reserveTestChat(chatStore, 'chat-while-unreadable', chatAt(MAIN_OLD))
+      ).rejects.toThrow(/relocation_blocked:.*is unreadable/s)
+      await expect(
+        restarted.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
+      ).rejects.toThrow(/relocation_blocked:.*restoreIntent/s)
+      expect(chatWorkspace()).toBe(MAIN_NEW)
+
+      restarted.restoreRelocationIntent('repo-1', backup)
+      expect(
+        readFileSync(
+          join(
+            intentDirectory(),
+            'quarantine',
+            readdirSync(join(intentDirectory(), 'quarantine')).find((n) => n.endsWith('.rejected'))!
+          ),
+          'utf8'
+        )
+      ).toBe('{ truncated')
+      healed = true
+      await restarted.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
+
+      expect(chatWorkspace()).toBe(MAIN_OLD)
+      expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+      await expect(
+        reserveTestChat(chatStore, 'chat-after-restore', chatAt(MAIN_NEW))
       ).resolves.toBeDefined()
     })
   })

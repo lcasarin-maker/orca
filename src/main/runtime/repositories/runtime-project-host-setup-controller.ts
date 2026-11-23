@@ -189,6 +189,15 @@ export class RuntimeProjectHostSetupController {
     return this.finishSetupUpdate(store, updateProjectHostSetup, args)
   }
 
+  /** Operator recovery for a repo whose relocation journal file cannot be trusted. */
+  restoreRelocationIntent(repoId: string, suppliedFile: string): void {
+    this.relocation.restoreIntent(repoId, suppliedFile)
+  }
+
+  rescanRelocationIntents(): void {
+    this.relocation.rescanIntents()
+  }
+
   private async finishSetupUpdate(
     store: RuntimeStore,
     updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,

@@ -1,9 +1,22 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { relocationAdmissionFence } from '../relocation-admission-fence'
-import { blockInterruptedRelocations, RelocationIntentJournal } from './relocation-intent-journal'
+import {
+  blockInterruptedRelocations,
+  intentSchemaProblem,
+  RelocationIntentJournal
+} from './relocation-intent-journal'
 
 let directory: string
 beforeEach(() => {
@@ -11,12 +24,14 @@ beforeEach(() => {
 })
 afterEach(() => {
   relocationAdmissionFence.release('repo/1')
+  relocationAdmissionFence.release('repo/2')
+  relocationAdmissionFence.releaseAll()
   rmSync(directory, { recursive: true, force: true })
 })
 
 const intent = {
   repoId: 'repo/1',
-  args: { setupId: 's' },
+  args: { setupId: 's', updates: { path: '/new' } },
   oldPath: '/old',
   roots: [{ from: '/old', to: '/new' }],
   worktreeIdEntries: [['repo/1::/old', 'repo/1::/new']] as [string, string][]
@@ -25,7 +40,7 @@ const intent = {
 it('round-trips an intent, then forgets it once cleared', () => {
   const journal = new RelocationIntentJournal(directory)
   journal.write(intent)
-  expect(journal.readAll()).toEqual([{ repoId: 'repo/1', intent }])
+  expect(journal.readAll()).toMatchObject([{ repoId: 'repo/1', intent }])
   journal.clear('repo/1')
   expect(journal.readAll()).toEqual([])
 })
@@ -58,7 +73,9 @@ it('fences the whole named repo for an unreadable or malformed intent, and no ot
     expect(() => relocationAdmissionFence.assertAdmitted('repo/2::/other')).not.toThrow()
     relocationAdmissionFence.release('repo/1')
   }
-  expect(journal.readAll()[0]?.problem).toMatch(/^invalid schema: oldPath is not a string/)
+  expect(journal.readAll()[0]?.problem).toMatch(
+    /^invalid schema: oldPath is not a non-empty string/
+  )
 })
 
 it('fails loudly when the journal directory cannot be listed', () => {
@@ -67,4 +84,97 @@ it('fails loudly when the journal directory cannot be listed', () => {
   expect(() => new RelocationIntentJournal(notADirectory).readAll()).toThrow(
     /relocation_journal_unreadable:.*ENOTDIR/
   )
+})
+
+const named = (repoId: string): string => join(directory, `${encodeURIComponent(repoId)}.json`)
+
+it.each([
+  ['args missing', { ...intent, args: undefined }, /args is not a setup update/],
+  ['args without updates', { ...intent, args: { setupId: 's' } }, /args is not a setup update/],
+  ['empty oldPath', { ...intent, oldPath: '' }, /oldPath/],
+  [
+    'ids of another repo',
+    { ...intent, worktreeIdEntries: [['repo/2::/a', 'repo/1::/b']] },
+    /prefixed repo\/1::/
+  ],
+  [
+    'ids without the repo prefix',
+    { ...intent, worktreeIdEntries: [['/old', '/new']] },
+    /prefixed repo\/1::/
+  ],
+  ['empty root', { ...intent, roots: [{ from: '', to: '/n' }] }, /roots/]
+])('rejects an intent with %s, on write and on read', (_name, bad, message) => {
+  expect(intentSchemaProblem(bad, 'repo/1')).toMatch(message)
+  expect(() => new RelocationIntentJournal(directory).write(bad as never)).toThrow(
+    /relocation_intent_invalid/
+  )
+  expect(intentSchemaProblem(intent, 'repo/1')).toBeNull()
+})
+
+it('also fences the repo a mis-named file claims', () => {
+  writeFileSync(named('repo/1'), JSON.stringify({ ...intent, repoId: 'repo/2' }))
+  blockInterruptedRelocations(new RelocationIntentJournal(directory), () => {})
+  expect(() => relocationAdmissionFence.assertAdmitted('repo/1::/x')).toThrow(/relocation_blocked/)
+  expect(() => relocationAdmissionFence.assertAdmitted('repo/2::/x')).toThrow(/relocation_blocked/)
+  expect(() => relocationAdmissionFence.assertAdmitted('repo/3::/x')).not.toThrow()
+})
+
+it('names the file and the recovery in the cause of an unreadable intent', () => {
+  writeFileSync(named('repo/1'), '{ nope')
+  blockInterruptedRelocations(new RelocationIntentJournal(directory), () => {})
+  expect(relocationAdmissionFence.get('repo/1')?.cause).toContain(named('repo/1'))
+  expect(relocationAdmissionFence.get('repo/1')?.cause).toMatch(/restoreIntent.*never deleted/s)
+})
+
+it('restores a validated intent, quarantining the broken file with its hash and deleting nothing', () => {
+  const journal = new RelocationIntentJournal(directory)
+  writeFileSync(named('repo/1'), '{ nope')
+  const supplied = join(directory, 'supplied.txt')
+  writeFileSync(supplied, JSON.stringify(intent))
+
+  expect(journal.restore('repo/1', supplied)).toEqual(intent)
+  expect(journal.readAll()).toEqual([{ repoId: 'repo/1', file: named('repo/1'), intent }])
+  const kept = readdirSync(join(directory, 'quarantine'))
+  const rejected = kept.find((name) => name.endsWith('.rejected'))!
+  expect(readFileSync(join(directory, 'quarantine', rejected), 'utf8')).toBe('{ nope')
+  expect(kept.find((name) => name.endsWith('.sha256'))).toBeDefined()
+})
+
+it('refuses a supplied file that does not validate and leaves the broken file where it was', () => {
+  const journal = new RelocationIntentJournal(directory)
+  writeFileSync(named('repo/1'), '{ nope')
+  const supplied = join(directory, 'supplied.txt')
+  writeFileSync(supplied, JSON.stringify({ ...intent, repoId: 'repo/2' }))
+
+  expect(() => journal.restore('repo/1', supplied)).toThrow(/relocation_restore_refused/)
+  expect(readFileSync(named('repo/1'), 'utf8')).toBe('{ nope')
+  expect(existsSync(join(directory, 'quarantine'))).toBe(false)
+})
+
+it('closes admission for every repo, and lifts it on a rescan, when the directory cannot be listed', () => {
+  const notADirectory = join(directory, 'file')
+  writeFileSync(notADirectory, '')
+  const journal = new RelocationIntentJournal(notADirectory)
+  blockInterruptedRelocations(journal, () => {})
+  expect(() => relocationAdmissionFence.assertAdmitted('repo/9::/any')).toThrow(
+    /relocation_blocked:.*ENOTDIR/s
+  )
+  expect(() => relocationAdmissionFence.acquire('repo/9', [])).toThrow(/relocation_blocked/)
+
+  rmSync(notADirectory)
+  blockInterruptedRelocations(journal, () => {})
+  expect(() => relocationAdmissionFence.assertAdmitted('repo/9::/any')).not.toThrow()
+})
+
+it.skipIf(process.getuid?.() === 0)('reports EACCES of the directory with its code', () => {
+  const locked = join(directory, 'locked')
+  mkdirSync(locked)
+  chmodSync(locked, 0o000)
+  try {
+    expect(() => new RelocationIntentJournal(locked).readAll()).toThrow(/EACCES/)
+    blockInterruptedRelocations(new RelocationIntentJournal(locked), () => {})
+    expect(() => relocationAdmissionFence.assertAdmitted('repo/9::/any')).toThrow(/EACCES/)
+  } finally {
+    chmodSync(locked, 0o700)
+  }
 })

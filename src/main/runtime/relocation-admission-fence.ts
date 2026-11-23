@@ -13,9 +13,14 @@ export type RelocationFenceEntry = {
 }
 
 const entries = new Map<string, RelocationFenceEntry>()
+/** Set when the intent journal cannot be listed: no repo can be named, so every admission waits. */
+let closedForAll: string | null = null
 
 export const relocationAdmissionFence = {
   acquire(repoId: string, workspaceIds: Iterable<string>): void {
+    if (closedForAll) {
+      throw new Error(`relocation_blocked:${closedForAll}`)
+    }
     const held = entries.get(repoId)
     if (held) {
       throw new Error(
@@ -35,6 +40,12 @@ export const relocationAdmissionFence = {
       entries.set(repoId, { ...held, state: 'blocked', cause })
     }
   },
+  blockAll(cause: string): void {
+    closedForAll = cause
+  },
+  releaseAll(): void {
+    closedForAll = null
+  },
   release(repoId: string): void {
     entries.delete(repoId)
   },
@@ -43,6 +54,9 @@ export const relocationAdmissionFence = {
   },
   /** Throws while `workspaceId` belongs to a relocation in flight or blocked. */
   assertAdmitted(workspaceId: string): void {
+    if (closedForAll) {
+      throw new Error(`relocation_blocked:${workspaceId}: ${closedForAll}`)
+    }
     for (const entry of entries.values()) {
       // A blocked repo may hold ids no one recorded (unreadable journal), so it fences the whole repo.
       if (
