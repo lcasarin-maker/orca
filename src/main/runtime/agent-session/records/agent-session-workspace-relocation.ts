@@ -6,6 +6,8 @@ export type AgentSessionWorkspaceRelocation = {
   executionHostId: ExecutionHostId
   /** [old workspace id, new workspace id] pairs. */
   moves: readonly (readonly [string, string])[]
+  /** Move only these chats (what the caller inspected); absent moves every chat found there. */
+  sessionIds?: readonly string[]
 }
 
 export type RelocatedAgentSession = { sessionId: string; workspaceId: string }
@@ -34,17 +36,20 @@ export function relocateAgentSessionWorkspaces(
   const moving = [...state.records.values()].filter(
     (record) =>
       record.location.executionHostId === command.executionHostId &&
-      moves.has(record.location.workspaceId)
+      moves.has(record.location.workspaceId) &&
+      (command.sessionIds === undefined || command.sessionIds.includes(record.sessionId))
   )
   for (const record of moving) {
     if (RUNNING_CLAIMS.has(record.lease.claimStatus)) {
       throw new Error(`agent_session_relocation_running:${record.sessionId}`)
     }
   }
+  const movingIds = new Set(moving.map((record) => record.sessionId))
   const occupant = [...state.records.values()].find(
     (record) =>
       record.location.executionHostId === command.executionHostId &&
-      targets.has(record.location.workspaceId)
+      targets.has(record.location.workspaceId) &&
+      !movingIds.has(record.sessionId)
   )
   if (occupant && moving.length > 0) {
     throw new Error(`agent_session_relocation_destination_occupied:${occupant.sessionId}`)

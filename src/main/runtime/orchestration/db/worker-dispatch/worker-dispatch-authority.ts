@@ -1,3 +1,4 @@
+import { relocationAdmissionFence } from '../../../relocation-admission-fence'
 import { OrchestrationError } from '../../orchestration-error'
 import type { OrchestrationDb } from '../orchestration-db'
 import { dispatchAssigneeOrcaSessionId } from '../../addressing/session-lineage/dispatch-assignee-orca-session-id'
@@ -21,6 +22,8 @@ export function prepareStartingWorkerAuthority(
 ): void {
   this.db.exec('BEGIN IMMEDIATE')
   try {
+    // A worker bound while its workspace id is in transit would run under a mixed id.
+    relocationAdmissionFence.assertAdmitted(params.worktreeId)
     // Read under the transaction so guarded updates cannot race another state change.
     const dispatch = this.getDispatchContextById(params.dispatchId)
     const worker = this.getWorkerDispatch(params.dispatchId)

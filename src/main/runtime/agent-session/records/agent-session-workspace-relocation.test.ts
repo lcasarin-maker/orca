@@ -194,4 +194,80 @@ describe('AgentSessionRecordStore.relocateWorkspaces', () => {
     expect(await readJournal('session-settled')).toEqual(before)
     expect(store.getRecord('session-settled')?.location.workspaceId).toBe(OLD_ID)
   })
+
+  it('stops while a settled chat still has a waiting or returned queue card, restoring everything', async () => {
+    for (const state of ['waiting', 'returned'] as const) {
+      const store = await open()
+      await settleTestChat(store, `session-${state}`, LOCATION)
+      await seedJournal(`session-${state}`, OLD_ID)
+      await withTestAgentSessionDatabase(directory, (db) =>
+        db
+          .prepare(
+            `INSERT INTO journal_queue_cards (session_id, epoch, message_id, revision, state, position, payload_json)
+             VALUES (?, 'epoch-1', 'card-1', 1, ?, 1, '{}')`
+          )
+          .run(`session-${state}`, state)
+      )
+      const persisted = await readPersistedTestAgentSessionStore(directory)
+      await expect(store.relocateWorkspaces('local', moves)).rejects.toThrow(
+        new RegExp(`agent_session_relocation_busy:session-${state}`)
+      )
+      expect(await readPersistedTestAgentSessionStore(directory)).toEqual(persisted)
+      expect((await readJournal(`session-${state}`)).chatLink).toBe(OLD_ID)
+      await closeTestAgentSessionRecordStores()
+      await rm(directory, { recursive: true, force: true })
+      directory = await mkdtemp(join(tmpdir(), 'orca-agent-session-relocation-'))
+    }
+  })
+
+  it('moves every chat of the workspace or none: a busy second chat keeps the first where it was', async () => {
+    const store = await open()
+    await settleTestChat(store, 'session-first', LOCATION)
+    await settleTestChat(store, 'session-second', LOCATION)
+    await seedJournal('session-first', OLD_ID)
+    await seedJournal('session-second', OLD_ID)
+    await withTestAgentSessionDatabase(directory, (db) =>
+      db
+        .prepare(
+          `INSERT INTO journal_submission_attempts
+            (session_id, epoch, message_id, attempt_sequence, attempt_index, current, item_id,
+             ordinal, submitted_at, fingerprint, dispatch_state, payload_json)
+           VALUES ('session-second', 'epoch-1', 'm-1', 1, 0, 1, 'item-1', 1, 1, 'fp', 'pending', '{}')`
+        )
+        .run()
+    )
+    const persisted = await readPersistedTestAgentSessionStore(directory)
+
+    await expect(store.relocateWorkspaces('local', moves)).rejects.toThrow(
+      /agent_session_relocation_busy:session-second/
+    )
+    expect(await readPersistedTestAgentSessionStore(directory)).toEqual(persisted)
+    expect((await readJournal('session-first')).chatLink).toBe(OLD_ID)
+    expect(store.getRecord('session-first')?.location.workspaceId).toBe(OLD_ID)
+  })
+
+  it('re-keys a record that has no journal row without creating one', async () => {
+    const store = await open()
+    await settleTestChat(store, 'session-record-only', LOCATION)
+
+    await expect(store.relocateWorkspaces('local', moves)).resolves.toEqual([
+      { sessionId: 'session-record-only', workspaceId: NEW_ID }
+    ])
+    const rows = await withTestAgentSessionDatabase(directory, (db) =>
+      db.prepare('SELECT COUNT(*) AS n FROM journal_chat_state').get()
+    )
+    expect(rows?.n).toBe(0)
+    expect(store.getRecord('session-record-only')?.location.workspaceId).toBe(NEW_ID)
+  })
+
+  it('moves only the chats it was told to, and leaves a stranger at the old id alone', async () => {
+    const store = await open()
+    await settleTestChat(store, 'session-ours', LOCATION)
+    await reserveTestChat(store, 'session-stranger', LOCATION)
+
+    await expect(store.relocateWorkspaces('local', moves, ['session-ours'])).resolves.toEqual([
+      { sessionId: 'session-ours', workspaceId: NEW_ID }
+    ])
+    expect(store.getRecord('session-stranger')?.location.workspaceId).toBe(OLD_ID)
+  })
 })

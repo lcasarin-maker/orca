@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { closeTestStores, createStore, testState } from '../../persistence/persistence-test-harness'
+import { withTestAgentSessionDatabase } from '../agent-session/records/agent-session-record-store-persistence.test-fixture'
 import type { Store } from '../../persistence/loading-store/store'
 import type { AgentSessionExecutionLocation } from '../../../shared/agent-session/lifecycle/agent-session-record'
 import type { AgentSessionRecordStore } from '../agent-session/records/agent-session-record-store'
@@ -22,6 +24,7 @@ import {
   relocateOrchestrationHistoryOnConnection
 } from '../../persistence/tracking-repos/repo-orchestration-relocation'
 import { hostWorktreeTarget } from '../../../shared/worktree/host-qualified-identity'
+import { relocationAdmissionFence } from '../relocation-admission-fence'
 import { RuntimeProjectHostSetupController } from './runtime-project-host-setup-controller'
 
 type RuntimeProjectHostSetupDeps = ConstructorParameters<
@@ -85,6 +88,7 @@ function makeController(
   current: Store,
   extra: {
     openAgentSessionRecordStore?: RuntimeProjectHostSetupDeps['openAgentSessionRecordStore']
+    chats?: RuntimeProjectHostSetupDeps['chats']
   } = {
     openAgentSessionRecordStore: async () => chatStore
   }
@@ -159,6 +163,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  relocationAdmissionFence.release('repo-1')
   db.close()
   await closeTestAgentSessionRecordStores()
   await closeTestStores()
@@ -262,7 +267,8 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
       .catch((error: unknown) => error)
 
     expect(outcome).toBeInstanceOf(AggregateError)
-    expect(String((outcome as Error).message)).toMatch(/could not be fully reverted/)
+    expect(String((outcome as Error).message)).toMatch(/could not be reverted/)
+    expect(relocationAdmissionFence.get('repo-1')?.state).toBe('blocked')
     expect(repoPath(store)).toBe(OLD)
     expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
     expect(chatWorkspace()).toBe(MAIN_OLD)
@@ -284,6 +290,181 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
     expect(metaKeys(store)).toEqual([MAIN_NEW])
     expect(runLinks()).toEqual([`chat-settled=${MAIN_NEW}`, `pty-settled=${MAIN_NEW}`])
     expect(chatWorkspace()).toBe(MAIN_NEW)
+  })
+
+  describe('admission fence while a relocation is in flight', () => {
+    // A chat store whose relocate commits durably and then reports a writer fault, as a crash
+    // between the journal commit and its acknowledgement would.
+    const faultyAfterCommit = (matchSource: string) => ({
+      listRecords: () => chatStore.listRecords(),
+      relocateWorkspaces: async (
+        host: Parameters<AgentSessionRecordStore['relocateWorkspaces']>[0],
+        moves: Parameters<AgentSessionRecordStore['relocateWorkspaces']>[1],
+        ids: Parameters<AgentSessionRecordStore['relocateWorkspaces']>[2]
+      ) => {
+        const done = await chatStore.relocateWorkspaces(host, moves, ids)
+        if (moves[0][0] === matchSource) {
+          throw new Error('writer fault after commit')
+        }
+        return done
+      }
+    })
+
+    it('inverts a chat move whose acknowledgement failed after the durable commit', async () => {
+      await expect(
+        makeController(store, {
+          openAgentSessionRecordStore: async () => faultyAfterCommit(MAIN_OLD)
+        }).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow('writer fault after commit')
+
+      expect(repoPath(store)).toBe(OLD)
+      expect(chatWorkspace()).toBe(MAIN_OLD)
+      expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+    })
+
+    it('rejects a chat admitted at the old id while the save is in flight, so the inverse cannot collide', async () => {
+      let racer = 'not tried'
+      vi.spyOn(store, 'flushPendingOrThrowAsync').mockImplementationOnce(async () => {
+        racer = await reserveTestChat(chatStore, 'chat-racer', chatAt(MAIN_OLD)).then(
+          () => 'admitted',
+          (error: Error) => error.message
+        )
+        throw new Error('disk full')
+      })
+      await expect(
+        makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow('disk full')
+
+      expect(racer).toMatch(/relocation_in_progress/)
+      expect(repoPath(store)).toBe(OLD)
+      expect(chatWorkspace()).toBe(MAIN_OLD)
+      expect(chatStore.getRecord('chat-racer')).toBeNull()
+    })
+  })
+
+  describe('a move that cannot be reverted stays blocked and recoverable', () => {
+    it('blocks admission with its cause, refuses other paths, and recovers on the old path', async () => {
+      let healed = false
+      const brokenInverse: NonNullable<
+        RuntimeProjectHostSetupDeps['openAgentSessionRecordStore']
+      > = async () => ({
+        listRecords: () => chatStore.listRecords(),
+        relocateWorkspaces: async (host, moves, ids) => {
+          if (moves[0][0] === MAIN_NEW && !healed) {
+            throw new Error('journal writer down')
+          }
+          return chatStore.relocateWorkspaces(host, moves, ids)
+        }
+      })
+      vi.spyOn(store, 'flushPendingOrThrowAsync').mockRejectedValueOnce(new Error('disk full'))
+      const controller = makeController(store, { openAgentSessionRecordStore: brokenInverse })
+
+      const failure = await controller
+        .updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+        .catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(AggregateError)
+      expect((failure as Error).message).toMatch(
+        /relocation_blocked:.*journal writer down.*Request .*old-name to recover/s
+      )
+
+      // Chats stay at the new id; nothing may be admitted at either id meanwhile.
+      expect(chatWorkspace()).toBe(MAIN_NEW)
+      for (const id of [MAIN_OLD, MAIN_NEW]) {
+        await expect(reserveTestChat(chatStore, 'chat-blocked', chatAt(id))).rejects.toThrow(
+          /relocation_blocked:.*disk full/s
+        )
+      }
+      // Another path is refused with the same cause; the move is not silently retried.
+      await expect(
+        controller.updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow(/relocation_blocked/)
+
+      healed = true
+      await controller.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
+
+      expect(repoPath(store)).toBe(OLD)
+      expect(chatWorkspace()).toBe(MAIN_OLD)
+      expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+      await expect(
+        reserveTestChat(chatStore, 'chat-after', chatAt(MAIN_NEW))
+      ).resolves.toBeDefined()
+    })
+  })
+
+  it('refuses, rather than orphan a settled chat, when the runtime cannot re-point chat links', async () => {
+    await expect(
+      makeController(store, {
+        chats: {
+          inspect: async () => ({ running: [], settled: ['chat-history'] })
+        }
+      }).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+    ).rejects.toThrow(/cannot re-point/)
+    expect(repoPath(store)).toBe(OLD)
+    expect(chatWorkspace()).toBe(MAIN_OLD)
+  })
+
+  describe('with the chat in the real journal database', () => {
+    const seedJournal = (): Promise<void> =>
+      withTestAgentSessionDatabase(chatDirectory(), (db) => {
+        db.prepare(
+          'INSERT INTO journal_chat_state (session_id, workspace_id, epoch) VALUES (?, ?, ?)'
+        ).run('chat-history', MAIN_OLD, 'epoch-1')
+        const event = db.prepare(
+          'INSERT INTO journal_events (session_id, epoch, sequence, saved_at, changes_json) VALUES (?, ?, ?, ?, ?)'
+        )
+        event.run('chat-history', 'epoch-1', 1, 1, '{"kind":"user","text":"hello  world"}')
+        event.run('chat-history', 'epoch-1', 2, 2, '{"kind":"assistant","text":"unicode é ✓"}')
+      })
+    const journal = (): Promise<{ link: string; transcript: string }> =>
+      withTestAgentSessionDatabase(chatDirectory(), (db) => ({
+        link: String(
+          db
+            .prepare('SELECT workspace_id FROM journal_chat_state WHERE session_id=?')
+            .get('chat-history')?.workspace_id
+        ),
+        transcript: createHash('sha256')
+          .update(
+            JSON.stringify(db.prepare('SELECT * FROM journal_events ORDER BY sequence').all())
+          )
+          .digest('hex')
+      }))
+
+    it('moves the journal link with the chat, keeps the transcript bytes, and the inverse restores both', async () => {
+      await seedJournal()
+      const before = await journal()
+      vi.spyOn(store, 'flushPendingOrThrowAsync').mockRejectedValueOnce(new Error('disk full'))
+      await expect(
+        makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow('disk full')
+      expect(await journal()).toEqual(before)
+
+      await makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      expect(await journal()).toEqual({ link: MAIN_NEW, transcript: before.transcript })
+    })
+
+    it('aborts, reverting profile, Run links and chat, when the journal shows input pending', async () => {
+      await seedJournal()
+      await withTestAgentSessionDatabase(chatDirectory(), (db) =>
+        db
+          .prepare(
+            `INSERT INTO journal_submission_attempts
+              (session_id, epoch, message_id, attempt_sequence, attempt_index, current, item_id,
+               ordinal, submitted_at, fingerprint, dispatch_state, payload_json)
+             VALUES ('chat-history', 'epoch-1', 'm-1', 1, 0, 1, 'item-1', 1, 1, 'fp', 'pending', '{}')`
+          )
+          .run()
+      )
+      const before = await journal()
+      await expect(
+        makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+      ).rejects.toThrow(/agent_session_relocation_busy:chat-history/)
+
+      expect(repoPath(store)).toBe(OLD)
+      expect(metaKeys(store)).toEqual([MAIN_OLD])
+      expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+      expect(chatWorkspace()).toBe(MAIN_OLD)
+      expect(await journal()).toEqual(before)
+    })
   })
 
   it('ignores relocation roots a caller tries to inject', async () => {

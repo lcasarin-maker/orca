@@ -194,25 +194,21 @@ export class RuntimeProjectHostSetupController {
     updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
     rawArgs: ProjectHostSetupUpdateArgs
   ): Promise<ProjectHostSetupUpdateResult> {
-    const { args, relocation } = this.relocation.prepare(store, rawArgs)
-    if (relocation) {
-      await this.relocation.assertSafe(relocation)
-    }
-    const result = await updateProjectHostSetupWithProvenKind(
-      store,
-      (setupArgs) => {
-        assertWslMoveHostSetupIdWritable(store, setupArgs)
-        return updateProjectHostSetup(setupArgs)
-      },
-      args,
-      true
+    const result = await this.relocation.update(store, updateProjectHostSetup, rawArgs, (args) =>
+      updateProjectHostSetupWithProvenKind(
+        store,
+        (setupArgs) => {
+          assertWslMoveHostSetupIdWritable(store, setupArgs)
+          return updateProjectHostSetup(setupArgs)
+        },
+        args,
+        true
+      )
     )
     if (!result) {
-      throw new Error(`Project host setup not found: ${args.setupId}`)
+      throw new Error(`Project host setup not found: ${rawArgs.setupId}`)
     }
-    if (relocation && result.repo && result.repo.path !== relocation.oldPath) {
-      await this.relocation.commit(store, updateProjectHostSetup, args, relocation)
-    }
+    const args = rawArgs
     if ('worktreeBasePath' in args.updates && result.repo) {
       void prepareLocalWorktreeRootForRepo(store, result.repo)
       invalidateAuthorizedRootsCache()

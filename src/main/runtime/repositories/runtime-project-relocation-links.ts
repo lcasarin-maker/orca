@@ -58,8 +58,10 @@ export function createRelocationLinks(host: RelocationStoreAccess): RelocationLi
               settled: moved.filter((record) => !running(record)).map((record) => record.sessionId)
             }
           },
-          relocate: async (worktreeIdMap) => {
-            await (await open()).relocateWorkspaces(LOCAL_EXECUTION_HOST_ID, [...worktreeIdMap])
+          relocate: async (worktreeIdMap, sessionIds) => {
+            await (
+              await open()
+            ).relocateWorkspaces(LOCAL_EXECUTION_HOST_ID, [...worktreeIdMap], sessionIds)
           }
         }
   }

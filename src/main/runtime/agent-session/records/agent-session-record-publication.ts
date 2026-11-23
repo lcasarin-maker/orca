@@ -47,8 +47,9 @@ export abstract class AgentSessionRecordPublication {
    */
   relocateWorkspaces = (
     executionHostId: ExecutionHostId,
-    moves: readonly (readonly [oldWorkspaceId: string, newWorkspaceId: string])[]
-  ) => this.commitStoreCommand({ kind: 'relocate-workspaces', executionHostId, moves })
+    moves: readonly (readonly [oldWorkspaceId: string, newWorkspaceId: string])[],
+    sessionIds?: readonly string[]
+  ) => this.commitStoreCommand({ kind: 'relocate-workspaces', executionHostId, moves, sessionIds })
 
   protected commitRecordCommand<C extends AgentSessionRecordCommand>(
     id: string,

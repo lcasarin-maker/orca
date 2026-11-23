@@ -1,0 +1,64 @@
+/**
+ * Admission fence for a repo relocation. While a repo moves, workspace ids are in transit: a chat
+ * or worker admitted at the old or the new id would leave the stores with mixed ids, or collide
+ * with the inverse that reverts a failed move. Admission points call `assertAdmitted`; a relocation
+ * that cannot finish or revert leaves the fence `blocked`, with its cause, until it is recovered.
+ */
+export type RelocationFenceEntry = {
+  repoId: string
+  workspaceIds: ReadonlySet<string>
+  state: 'running' | 'blocked'
+  /** Why the fence is held; for a blocked fence, what failed and what recovers it. */
+  cause: string
+}
+
+const entries = new Map<string, RelocationFenceEntry>()
+
+export const relocationAdmissionFence = {
+  acquire(repoId: string, workspaceIds: Iterable<string>): void {
+    const held = entries.get(repoId)
+    if (held) {
+      throw new Error(
+        `relocation_${held.state === 'blocked' ? 'blocked' : 'in_progress'}:${held.cause}`
+      )
+    }
+    entries.set(repoId, {
+      repoId,
+      workspaceIds: new Set(workspaceIds),
+      state: 'running',
+      cause: `repo ${repoId} is being relocated`
+    })
+  },
+  block(repoId: string, cause: string): void {
+    const held = entries.get(repoId)
+    if (held) {
+      entries.set(repoId, { ...held, state: 'blocked', cause })
+    }
+  },
+  release(repoId: string): void {
+    entries.delete(repoId)
+  },
+  get(repoId: string): RelocationFenceEntry | undefined {
+    return entries.get(repoId)
+  },
+  /** Throws while `workspaceId` belongs to a relocation in flight or blocked. */
+  assertAdmitted(workspaceId: string): void {
+    for (const entry of entries.values()) {
+      if (entry.workspaceIds.has(workspaceId)) {
+        throw new Error(
+          `relocation_${entry.state === 'blocked' ? 'blocked' : 'in_progress'}:${workspaceId}: ${entry.cause}`
+        )
+      }
+    }
+  },
+  /** Chat admissions (`reserve`/`found`) carry the workspace they place a chat in. */
+  assertMutationAdmitted(mutation: {
+    kind: string
+    command?: { kind: string; request?: { location: { workspaceId: string } } }
+  }): void {
+    const { command } = mutation
+    if (mutation.kind === 'command' && (command?.kind === 'reserve' || command?.kind === 'found')) {
+      this.assertAdmitted(command.request?.location.workspaceId ?? '')
+    }
+  }
+}

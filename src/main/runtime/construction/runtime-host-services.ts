@@ -50,6 +50,8 @@ import { countRepoTerminalsNotKnownExited } from '../workspaces/removal/project-
 export abstract class OrcaRuntimeWithPreservedBranchCleanup extends RuntimeAgentStatusSources {
   protected abstract finishGroupFolderCreation: Calls.FinishGroupFolderCreation
   declare acquireFileWatcherRemoval: Calls.AcquireFileWatcherRemoval
+  // Implemented by the workspace process-listing layer, below this class.
+  abstract openAgentSessionRecordStore(): Calls.OpenAgentSessionRecordStoreResult
   protected abstract tryGetWorkspaceSessionHostIdForWorktree(
     worktreeId: string
   ): ExecutionHostId | null

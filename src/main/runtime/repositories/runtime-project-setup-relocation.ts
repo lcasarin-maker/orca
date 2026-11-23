@@ -2,7 +2,8 @@ import { statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type {
   ProjectHostSetup,
-  ProjectHostSetupUpdateArgs
+  ProjectHostSetupUpdateArgs,
+  ProjectHostSetupUpdateResult
 } from '../../../shared/project/project-types'
 import type { Repo } from '../../../shared/repository/repo-types'
 import { getRepoExecutionHostId } from '../../../shared/execution-host/execution-host'
@@ -12,6 +13,7 @@ import {
   type RelocationStoreAccess
 } from './runtime-project-relocation-links'
 import type { RuntimeStore } from '../construction/runtime-store-contract'
+import { relocationAdmissionFence } from '../relocation-admission-fence'
 import { readAllWorktreeMetaForRepo } from '../../persistence/host-qualified-worktree-meta'
 import {
   mapRelocatedWorktreeIds,
@@ -39,14 +41,22 @@ export type RelocationLinkDependencies = {
    */
   chats?: {
     inspect: (worktreeIds: readonly string[]) => Promise<{ running: string[]; settled: string[] }>
-    relocate?: (worktreeIdMap: ReadonlyMap<string, string>) => Promise<void>
+    relocate?: (
+      worktreeIdMap: ReadonlyMap<string, string>,
+      sessionIds: readonly string[]
+    ) => Promise<void>
   }
 }
 
+type BlockedRelocation = { args: ProjectHostSetupUpdateArgs; relocation: PendingRelocation }
+
 export type PendingRelocation = {
+  repoId: string
   oldPath: string
   roots: RelocationRoot[]
   worktreeIdMap: Map<string, string>
+  /** The settled chats inspected before the move: the only ones it moves, and the only ones it inverts. */
+  chatSessionIds?: string[]
 }
 
 function isExistingDirectory(path: string): boolean {
@@ -68,6 +78,7 @@ type ProjectSetupRelocationDependencies = RelocationLinkDependencies &
 /** Moves a repo-backed setup to a relocated checkout: profile, Run links and chat links together. */
 export class ProjectSetupRelocation {
   private readonly deps: ProjectSetupRelocationDependencies
+  private readonly blocked = new Map<string, BlockedRelocation>()
 
   constructor(deps: ProjectSetupRelocationDependencies) {
     // Explicit links win (tests); otherwise they come from the runtime's own stores.
@@ -83,7 +94,7 @@ export class ProjectSetupRelocation {
   prepare(
     store: RuntimeStore,
     args: ProjectHostSetupUpdateArgs
-  ): { args: ProjectHostSetupUpdateArgs; relocation: PendingRelocation | null } {
+  ): { args: ProjectHostSetupUpdateArgs; relocation: PendingRelocation | null; repoId?: string } {
     const { relocationRoots: _callerRoots, ...updates } = args.updates
     const plain = { ...args, updates }
     const newPath = updates.path?.trim()
@@ -96,7 +107,7 @@ export class ProjectSetupRelocation {
           )
       : undefined
     if (!repo || !newPath || newPath === repo.path) {
-      return { args: plain, relocation: null }
+      return { args: plain, relocation: null, repoId: repo?.id }
     }
     // Default-layout workspaces move with the checkout only when the disk shows that they did.
     const defaultRoots: RelocationRoot[] = []
@@ -124,8 +135,10 @@ export class ProjectSetupRelocation {
     })
     const ids = Object.keys(readAllWorktreeMetaForRepo(store, repo))
     return {
+      repoId: repo.id,
       args: { ...args, updates: { ...updates, relocationRoots: defaultRoots } },
       relocation: {
+        repoId: repo.id,
         oldPath: repo.path,
         roots,
         worktreeIdMap: mapRelocatedWorktreeIds(ids, repo.id, roots)
@@ -143,6 +156,7 @@ export class ProjectSetupRelocation {
       )
     }
     const { running, settled } = await this.deps.chats.inspect([...relocation.worktreeIdMap.keys()])
+    relocation.chatSessionIds = settled
     if (running.length > 0) {
       throw new Error(
         `Repo relocation refused: chat sessions still running in the moved workspaces (${running.join(', ')}).`
@@ -155,59 +169,125 @@ export class ProjectSetupRelocation {
     }
   }
 
-  /** Run links, then durable save; any failure puts registry and Run links back and rethrows. */
+  /**
+   * The whole move, fenced: no chat or worker is admitted at either id from the safety check until
+   * the move is committed or fully reverted. A move that cannot be reverted stays blocked, with its
+   * cause, and is recovered by asking for the old path again.
+   */
+  async update(
+    store: RuntimeStore,
+    updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
+    rawArgs: ProjectHostSetupUpdateArgs,
+    apply: (args: ProjectHostSetupUpdateArgs) => Promise<ProjectHostSetupUpdateResult | null>
+  ): Promise<ProjectHostSetupUpdateResult | null> {
+    const { args, relocation, repoId } = this.prepare(store, rawArgs)
+    await this.recoverBlocked(store, updateProjectHostSetup, repoId, rawArgs.updates.path)
+    if (!relocation) {
+      return apply(args)
+    }
+    const ids = [...relocation.worktreeIdMap.keys(), ...relocation.worktreeIdMap.values()]
+    relocationAdmissionFence.acquire(relocation.repoId, ids)
+    try {
+      await this.assertSafe(relocation)
+      const result = await apply(args)
+      if (result?.repo && result.repo.path !== relocation.oldPath) {
+        await this.commit(store, updateProjectHostSetup, args, relocation)
+      }
+      return result
+    } finally {
+      if (!this.blocked.has(relocation.repoId)) {
+        relocationAdmissionFence.release(relocation.repoId)
+      }
+    }
+  }
+
+  /** A blocked repo accepts only the request that recovers it: its old path. */
+  private async recoverBlocked(
+    store: RuntimeStore,
+    updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
+    repoId: string | undefined,
+    requestedPath: string | undefined
+  ): Promise<void> {
+    const blocked = repoId === undefined ? undefined : this.blocked.get(repoId)
+    if (!repoId || !blocked || requestedPath === undefined) {
+      return
+    }
+    const { oldPath } = blocked.relocation
+    if (requestedPath.trim() !== oldPath) {
+      throw new Error(
+        `relocation_blocked: ${relocationAdmissionFence.get(repoId)?.cause ?? ''} Request ${oldPath} to recover.`
+      )
+    }
+    const failures = await this.revert(store, updateProjectHostSetup, blocked)
+    if (failures.length > 0) {
+      throw new AggregateError(failures, `relocation_blocked: recovery of ${oldPath} failed.`)
+    }
+    this.blocked.delete(repoId)
+    relocationAdmissionFence.release(repoId)
+  }
+
+  /** Run links, chat links, then the durable save; a failure of any step reverts them all. */
   async commit(
     store: RuntimeStore,
     updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
     args: ProjectHostSetupUpdateArgs,
     relocation: PendingRelocation
   ): Promise<void> {
-    let runLinksMoved = false
-    let chatLinksMoved = false
     try {
       this.deps.runLinks?.relocate(relocation.worktreeIdMap)
-      runLinksMoved = true
-      await this.deps.chats?.relocate?.(relocation.worktreeIdMap)
-      chatLinksMoved = true
+      await this.deps.chats?.relocate?.(relocation.worktreeIdMap, relocation.chatSessionIds ?? [])
       await store.flushPendingOrThrowAsync?.()
     } catch (error) {
-      const failures: unknown[] = []
-      const attempt = async (step: () => unknown): Promise<void> => {
-        try {
-          await step()
-        } catch (revertError) {
-          failures.push(revertError)
-        }
+      const failures = await this.revert(store, updateProjectHostSetup, { args, relocation })
+      if (failures.length === 0) {
+        throw error
       }
-      const inverse = new Map([...relocation.worktreeIdMap].map(([from, to]) => [to, from]))
-      if (chatLinksMoved) {
-        await attempt(() => this.deps.chats?.relocate?.(inverse))
-      }
-      if (runLinksMoved) {
-        await attempt(() => this.deps.runLinks?.relocate(inverse))
-      }
-      await attempt(() =>
-        withTrustedRelocationRevert(() =>
-          updateProjectHostSetup({
-            ...args,
-            updates: {
-              path: relocation.oldPath,
-              relocationRoots: relocation.roots
-                .slice(1)
-                .map(({ from, to }) => ({ from: to, to: from }))
-            }
-          })
-        )
+      const cause = `Relocation of repo ${relocation.repoId} from ${relocation.oldPath} failed (${String(error)}) and could not be reverted (${failures.map(String).join('; ')}); admissions stay blocked.`
+      this.blocked.set(relocation.repoId, { args, relocation })
+      relocationAdmissionFence.block(relocation.repoId, cause)
+      throw new AggregateError(
+        [error, ...failures],
+        `relocation_blocked: ${cause} Request ${relocation.oldPath} to recover.`
       )
-      await attempt(() => store.flushPendingOrThrowAsync?.())
-      this.deps.invalidateResolvedWorktrees()
-      this.deps.notifyReposChanged()
-      throw failures.length === 0
-        ? error
-        : new AggregateError(
-            [error, ...failures],
-            'Repo relocation failed and could not be fully reverted; restart Orca and re-check the project path.'
-          )
     }
+  }
+
+  /**
+   * Puts every store back at the old ids. Each step is idempotent, so a step whose outcome is
+   * unknown (failed after its durable commit) is simply inverted too. Returns what still failed.
+   */
+  private async revert(
+    store: RuntimeStore,
+    updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
+    { args, relocation }: BlockedRelocation
+  ): Promise<unknown[]> {
+    const failures: unknown[] = []
+    const attempt = async (step: () => unknown): Promise<void> => {
+      try {
+        await step()
+      } catch (revertError) {
+        failures.push(revertError)
+      }
+    }
+    const inverse = new Map([...relocation.worktreeIdMap].map(([from, to]) => [to, from]))
+    await attempt(() => this.deps.chats?.relocate?.(inverse, relocation.chatSessionIds ?? []))
+    await attempt(() => this.deps.runLinks?.relocate(inverse))
+    await attempt(() =>
+      withTrustedRelocationRevert(() =>
+        updateProjectHostSetup({
+          ...args,
+          updates: {
+            path: relocation.oldPath,
+            relocationRoots: relocation.roots
+              .slice(1)
+              .map(({ from, to }) => ({ from: to, to: from }))
+          }
+        })
+      )
+    )
+    await attempt(() => store.flushPendingOrThrowAsync?.())
+    this.deps.invalidateResolvedWorktrees()
+    this.deps.notifyReposChanged()
+    return failures
   }
 }
