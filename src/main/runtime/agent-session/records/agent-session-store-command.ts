@@ -46,6 +46,12 @@ import {
   type AgentSessionIdleForget
 } from './agent-session-record-forget'
 import type { AgentSessionStoreState } from './agent-session-store-state'
+import {
+  agentSessionRelocationWorkspaceIds,
+  relocateAgentSessionWorkspaces,
+  type AgentSessionWorkspaceRelocation,
+  type RelocatedAgentSession
+} from './agent-session-workspace-relocation'
 
 export type AgentSessionStoreCommand =
   | {
@@ -76,6 +82,7 @@ export type AgentSessionStoreCommand =
   | { kind: 'tabs-background-backfill'; sessionIds: readonly string[] }
   | { kind: 'permission-backfill'; fullAccess: ReadonlyMap<string, boolean> }
   | ({ kind: 'forget-idle'; legacyTabIds: readonly string[] } & AgentSessionIdleForget)
+  | AgentSessionWorkspaceRelocation
 
 export type AgentSessionStoreCommandResult<C extends AgentSessionStoreCommand> = C extends {
   kind: 'reserve' | 'found'
@@ -101,7 +108,9 @@ export type AgentSessionStoreCommandResult<C extends AgentSessionStoreCommand> =
                     ? string[]
                     : C extends { kind: 'forget-idle' }
                       ? boolean
-                      : void
+                      : C extends { kind: 'relocate-workspaces' }
+                        ? RelocatedAgentSession[]
+                        : void
 
 export function agentSessionStoreCommandSelection(command: AgentSessionStoreCommand): {
   recordIds: string[]
@@ -109,6 +118,8 @@ export function agentSessionStoreCommandSelection(command: AgentSessionStoreComm
   adoptedNativeId?: string
   legacyRecordIds?: readonly string[]
   missingPermission?: boolean
+  /** Records whose workspace id is one of these are loaded for the command. */
+  workspaceIds?: readonly string[]
   allCallers?: boolean
   tabs?: boolean
   pruneAt?: number
@@ -164,6 +175,8 @@ export function agentSessionStoreCommandSelection(command: AgentSessionStoreComm
       return { recordIds: [...command.sessionIds], tabs: true }
     case 'permission-backfill':
       return { recordIds: [], missingPermission: true }
+    case 'relocate-workspaces':
+      return { recordIds: [], workspaceIds: agentSessionRelocationWorkspaceIds(command) }
     case 'forget-idle':
       return { recordIds: [command.sessionId], legacyRecordIds: command.legacyTabIds, tabs: true }
   }
@@ -235,6 +248,8 @@ export function applyAgentSessionStoreCommand(
       return backfillAgentSessionBackground(state, command.sessionIds)
     case 'forget-idle':
       return forgetIdleAgentSessionRecord(state, command, command.legacyTabIds)
+    case 'relocate-workspaces':
+      return relocateAgentSessionWorkspaces(state, command)
     case 'permission-backfill':
       for (const [id, record] of state.records) {
         if (record.permissionMode !== undefined) {

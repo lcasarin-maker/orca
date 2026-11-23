@@ -73,6 +73,7 @@ export function agentSessionStoreMutationKeys(mutation: AgentSessionStoreMutatio
   adoptedNativeId?: string
   legacyRecordIds?: readonly string[]
   missingPermission?: boolean
+  workspaceIds?: readonly string[]
   tabs?: boolean
   pruneAt?: number
 } {

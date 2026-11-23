@@ -5,6 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { closeTestStores, createStore, testState } from '../../persistence/persistence-test-harness'
 import type { Store } from '../../persistence/loading-store/store'
+import type { AgentSessionExecutionLocation } from '../../../shared/agent-session/lifecycle/agent-session-record'
+import type { AgentSessionRecordStore } from '../agent-session/records/agent-session-record-store'
+import {
+  closeTestAgentSessionRecordStores,
+  openTestAgentSessionRecordStore
+} from '../agent-session/records/agent-session-record-store-test-harness'
+import {
+  reserveTestChat,
+  settleTestChat
+} from '../agent-session/records/agent-session-relocation.test-fixture'
 import Database from '../../sqlite/sync-database'
 import { createCoreTablesSql } from '../orchestration/db/schema/create-core-tables-sql'
 import {
@@ -59,34 +69,25 @@ let MAIN_NEW: string
 let store: Store
 let db: Database
 
-type FakeChat = { workspaceId: string; running: boolean }
-// Stand-in for the chat journal: sessions keyed by id, each linked to one workspace id.
-let chatSessions: Map<string, FakeChat>
-
-function fakeChats(withRelocate = true): NonNullable<RuntimeProjectHostSetupDeps['chats']> {
-  return {
-    inspect: async (ids) => {
-      const at = [...chatSessions].filter(([, chat]) => ids.includes(chat.workspaceId))
-      return {
-        running: at.filter(([, chat]) => chat.running).map(([id]) => id),
-        settled: at.filter(([, chat]) => !chat.running).map(([id]) => id)
-      }
-    },
-    ...(withRelocate
-      ? {
-          relocate: async (map: ReadonlyMap<string, string>) => {
-            for (const chat of chatSessions.values()) {
-              chat.workspaceId = map.get(chat.workspaceId) ?? chat.workspaceId
-            }
-          }
-        }
-      : {})
-  }
-}
+// The real chat record store (own worker and journal database), seeded with one settled chat.
+let chatStore: AgentSessionRecordStore
+const chatDirectory = (): string => join(testState.dir, 'chats')
+const chatAt = (workspaceId: string): AgentSessionExecutionLocation => ({
+  executionHostId: 'local',
+  wslDistro: null,
+  workspaceId,
+  workspaceKind: 'git-worktree'
+})
+const chatWorkspace = (): string | undefined =>
+  chatStore.getRecord('chat-history')?.location.workspaceId
 
 function makeController(
   current: Store,
-  extra: { chats?: RuntimeProjectHostSetupDeps['chats'] } = {}
+  extra: {
+    openAgentSessionRecordStore?: RuntimeProjectHostSetupDeps['openAgentSessionRecordStore']
+  } = {
+    openAgentSessionRecordStore: async () => chatStore
+  }
 ): RuntimeProjectHostSetupController {
   return new RuntimeProjectHostSetupController({
     getStore: () => current,
@@ -104,7 +105,6 @@ function makeController(
         assertNoLiveWorkersInRelocation(db, { worktreeIdMap }),
       relocate: (worktreeIdMap) => relocateOrchestrationHistoryOnConnection(db, { worktreeIdMap })
     },
-    chats: fakeChats(),
     ...extra
   })
 }
@@ -154,11 +154,13 @@ beforeEach(async () => {
   )
   dispatch.run('pty-settled', 'succeeded', MAIN_OLD, 'term-1')
   dispatch.run('chat-settled', 'succeeded', MAIN_OLD, 'structworker_1')
-  chatSessions = new Map([['chat-history', { workspaceId: MAIN_OLD, running: false }]])
+  chatStore = await openTestAgentSessionRecordStore(chatDirectory())
+  await settleTestChat(chatStore, 'chat-history', chatAt(MAIN_OLD))
 })
 
 afterEach(async () => {
   db.close()
+  await closeTestAgentSessionRecordStores()
   await closeTestStores()
   rmSync(testState.dir, { recursive: true, force: true })
   vi.restoreAllMocks()
@@ -197,11 +199,16 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
 
   it('keeps a settled chat: same session id, new workspace link, nothing else rewritten', async () => {
     await makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
-    expect([...chatSessions]).toEqual([['chat-history', { workspaceId: MAIN_NEW, running: false }]])
+    expect(chatWorkspace()).toBe(MAIN_NEW)
+    // Visible by id at the new path after the chat store reopens.
+    await closeTestAgentSessionRecordStores()
+    chatStore = await openTestAgentSessionRecordStore(chatDirectory())
+    expect(chatStore.listWorkspaceSessions(chatAt(MAIN_NEW)).sessionIds).toEqual(['chat-history'])
+    expect(chatStore.listWorkspaceSessions(chatAt(MAIN_OLD)).sessionIds).toEqual([])
   })
 
   it('aborts without mutating when a chat is running in a moved workspace', async () => {
-    chatSessions.set('chat-working', { workspaceId: MAIN_OLD, running: true })
+    await reserveTestChat(chatStore, 'chat-working', chatAt(MAIN_OLD))
     const flush = vi.spyOn(store, 'flushPendingOrThrowAsync')
     await expect(
       makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
@@ -210,23 +217,24 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
     expect(repoPath(store)).toBe(OLD)
     expect(metaKeys(store)).toEqual([MAIN_OLD])
     expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
-    expect(chatSessions.get('chat-history')?.workspaceId).toBe(MAIN_OLD)
+    expect(chatWorkspace()).toBe(MAIN_OLD)
     expect(flush).not.toHaveBeenCalled()
   })
 
-  it('refuses, rather than orphan a settled chat, when the runtime cannot re-point links', async () => {
+  it('rolls everything back when another chat already holds the destination workspace', async () => {
+    await reserveTestChat(chatStore, 'chat-occupant', chatAt(MAIN_NEW))
     await expect(
-      makeController(store, { chats: fakeChats(false) }).updateSetup({
-        setupId: setupId(store),
-        updates: { path: MOVED }
-      })
-    ).rejects.toThrow(/cannot re-point/)
+      makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
+    ).rejects.toThrow(/agent_session_relocation_destination_occupied:chat-occupant/)
+
     expect(repoPath(store)).toBe(OLD)
+    expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+    expect(chatWorkspace()).toBe(MAIN_OLD)
   })
 
   it('refuses when the runtime cannot inspect chats at all', async () => {
     await expect(
-      makeController(store, { chats: undefined }).updateSetup({
+      makeController(store, { openAgentSessionRecordStore: undefined }).updateSetup({
         setupId: setupId(store),
         updates: { path: MOVED }
       })
@@ -244,7 +252,7 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
     expect(metaKeys(store)).toEqual([MAIN_OLD])
     expect(store.getAllWorktreeMeta()[MAIN_OLD].instanceId).toBe('inst-main')
     expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
-    expect(chatSessions.get('chat-history')?.workspaceId).toBe(MAIN_OLD)
+    expect(chatWorkspace()).toBe(MAIN_OLD)
   })
 
   it('reports a persistent save failure as not fully reverted, with memory and Run links back at the old path', async () => {
@@ -257,14 +265,17 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
     expect(String((outcome as Error).message)).toMatch(/could not be fully reverted/)
     expect(repoPath(store)).toBe(OLD)
     expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
+    expect(chatWorkspace()).toBe(MAIN_OLD)
   })
 
   it('resumes deterministically after a crash between the Run store and the profile save', async () => {
     // The first attempt committed Run links, then the process died before the profile was saved.
     relocateOrchestrationHistoryOnConnection(db, { worktreeIdMap: new Map([[MAIN_OLD, MAIN_NEW]]) })
+    await chatStore.relocateWorkspaces('local', [[MAIN_OLD, MAIN_NEW]])
     await closeTestStores()
     store = createStore()
     expect(repoPath(store)).toBe(OLD)
+    expect(chatWorkspace()).toBe(MAIN_NEW)
     expect(runLinks()).toEqual([`chat-settled=${MAIN_NEW}`, `pty-settled=${MAIN_NEW}`])
 
     await makeController(store).updateSetup({ setupId: setupId(store), updates: { path: MOVED } })
@@ -272,6 +283,7 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
     expect(repoPath(store)).toBe(MOVED)
     expect(metaKeys(store)).toEqual([MAIN_NEW])
     expect(runLinks()).toEqual([`chat-settled=${MAIN_NEW}`, `pty-settled=${MAIN_NEW}`])
+    expect(chatWorkspace()).toBe(MAIN_NEW)
   })
 
   it('ignores relocation roots a caller tries to inject', async () => {

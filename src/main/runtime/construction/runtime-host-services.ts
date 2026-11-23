@@ -277,7 +277,7 @@ export abstract class OrcaRuntimeWithPreservedBranchCleanup extends RuntimeAgent
         this.isPtyKnownExited(ptyId)
       ),
     getOrchestrationDb: () => this.getExistingOrchestrationDb(),
-    listAgentSessionRecords: async () => (await this.openAgentSessionRecordStore()).listRecords()
+    openAgentSessionRecordStore: () => this.openAgentSessionRecordStore()
   })
 
   protected readonly projectGroups = new RuntimeProjectGroupController({

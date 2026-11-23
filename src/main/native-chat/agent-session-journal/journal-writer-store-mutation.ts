@@ -82,13 +82,19 @@ export function resolveJournalWriterStoreMutation(
     extraPredicates.push(`CASE WHEN json_valid(record_json)
       THEN json_type(record_json,'$.permissionMode') IS NULL ELSE 0 END`)
   }
+  if (identity.workspaceIds !== undefined) {
+    extraPredicates.push(`CASE WHEN json_valid(record_json)
+      THEN json_extract(record_json,'$.location.workspaceId') IN (SELECT value FROM json_each(?))
+      ELSE 0 END`)
+  }
   for (const row of db
     .prepare(`SELECT session_id,record_json FROM agent_session_records
       WHERE session_id IN (SELECT value FROM json_each(?))
         ${extraPredicates.map((predicate) => `OR (${predicate})`).join(' ')} ORDER BY rowid`)
     .all(
       JSON.stringify(recordIds),
-      ...(identity.adoptedNativeId !== undefined ? [identity.adoptedNativeId] : [])
+      ...(identity.adoptedNativeId !== undefined ? [identity.adoptedNativeId] : []),
+      ...(identity.workspaceIds !== undefined ? [JSON.stringify(identity.workspaceIds)] : [])
     )) {
     loadAgentSessionStoreRecordRow(state, String(row.session_id), String(row.record_json), false)
   }
