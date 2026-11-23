@@ -151,11 +151,16 @@ export class RelocationIntentJournal {
     })
   }
 
+  /** Where an operator drops a validated copy of a repo's intent for the next recovery request. */
+  inboxFile(repoId: string): string | null {
+    return this.directory ? join(this.directory, 'restore', fileFor(repoId)) : null
+  }
+
   /**
-   * Moves a journal file that cannot be trusted aside, never deleting it, with the hash of what was
-   * moved so the evidence stays checkable. Returns where it went.
+   * Copies the active file to quarantine with the hash of its bytes, leaving the active file where
+   * it is: the block must survive a failure between this copy and the publication of its successor.
    */
-  quarantine(repoId: string): string | null {
+  preserve(repoId: string): string | null {
     if (!this.directory) {
       return null
     }
@@ -172,18 +177,19 @@ export class RelocationIntentJournal {
     const folder = join(this.directory, 'quarantine')
     mkdirSync(folder, { recursive: true })
     const destination = join(folder, `${fileFor(repoId)}.${Date.now()}.rejected`)
-    writeFileSync(
+    writeDurably(destination, bytes)
+    writeDurably(
       `${destination}.sha256`,
       `${createHash('sha256').update(bytes).digest('hex')}  ${source}\n`
     )
-    renameSync(source, destination)
     return destination
   }
 
   /**
    * Installs an operator-supplied intent for a repo whose own file cannot be trusted. The supplied
-   * file must pass the same strict validation and name this repo; only then is the broken file
-   * quarantined and the validated one written. Any failure leaves everything as it was.
+   * file must pass the same strict validation and name this repo; the broken file is preserved, and
+   * the validated intent replaces it by one atomic rename. A failure at any point leaves the active
+   * file as it was.
    */
   restore(repoId: string, suppliedFile: string): RelocationIntent {
     const parsed: unknown = JSON.parse(readFileSync(suppliedFile, 'utf8'))
@@ -192,9 +198,31 @@ export class RelocationIntentJournal {
       throw new Error(`relocation_restore_refused: ${suppliedFile} is invalid: ${problem}`)
     }
     const intent = parsed as RelocationIntent
-    this.quarantine(repoId)
+    this.preserve(repoId)
     this.write(intent)
     return intent
+  }
+
+  /** The supplied copy is kept (moved, not deleted) once it has been installed. */
+  retireInbox(repoId: string): void {
+    const inbox = this.inboxFile(repoId)
+    if (inbox && this.directory) {
+      mkdirSync(join(this.directory, 'quarantine'), { recursive: true })
+      renameSync(
+        inbox,
+        join(this.directory, 'quarantine', `${fileFor(repoId)}.${Date.now()}.supplied`)
+      )
+    }
+  }
+}
+
+function writeDurably(path: string, data: string | Buffer): void {
+  const fd = openSync(path, 'wx')
+  try {
+    writeFileSync(fd, data)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
   }
 }
 
@@ -283,7 +311,7 @@ export function blockInterruptedRelocations(
   } catch (error) {
     if (error instanceof RelocationJournalUnlistableError) {
       relocationAdmissionFence.blockAll(
-        `${error.message}. Admissions stay closed for every repo until the directory is readable; fix it, then restart or rescan relocation intents.`
+        `${error.message}. Admissions stay closed for every repo until the directory is readable; fix it, then restart the runtime.`
       )
       return
     }
@@ -292,7 +320,7 @@ export function blockInterruptedRelocations(
   for (const { repoId, intent, problem, file, relatedRepoIds } of reads) {
     const ids = (intent?.worktreeIdEntries ?? []).flat()
     const how = problem
-      ? ` Its journal file ${file ?? ''} is ${problem}. With a validated copy of the intent, restore it (restoreIntent, docs/relocation-intent-recovery.md); the broken file is quarantined, never deleted.`
+      ? ` Its journal file ${file ?? ''} is ${problem}. With a validated copy of the intent, drop it at ${journal.inboxFile(repoId)} and request the old path (docs/relocation-intent-recovery.md); the broken file is preserved in quarantine, never deleted.`
       : ''
     for (const fenced of [repoId, ...(relatedRepoIds ?? [])]) {
       if (!relocationAdmissionFence.get(fenced)) {

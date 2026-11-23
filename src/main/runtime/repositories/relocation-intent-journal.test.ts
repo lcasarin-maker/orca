@@ -10,7 +10,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { relocationAdmissionFence } from '../relocation-admission-fence'
 import {
   blockInterruptedRelocations,
@@ -123,10 +123,12 @@ it('names the file and the recovery in the cause of an unreadable intent', () =>
   writeFileSync(named('repo/1'), '{ nope')
   blockInterruptedRelocations(new RelocationIntentJournal(directory), () => {})
   expect(relocationAdmissionFence.get('repo/1')?.cause).toContain(named('repo/1'))
-  expect(relocationAdmissionFence.get('repo/1')?.cause).toMatch(/restoreIntent.*never deleted/s)
+  expect(relocationAdmissionFence.get('repo/1')?.cause).toMatch(
+    /drop it at .*restore.*never deleted/s
+  )
 })
 
-it('restores a validated intent, quarantining the broken file with its hash and deleting nothing', () => {
+it('restores a validated intent, preserving the broken file with its hash and deleting nothing', () => {
   const journal = new RelocationIntentJournal(directory)
   writeFileSync(named('repo/1'), '{ nope')
   const supplied = join(directory, 'supplied.txt')
@@ -176,5 +178,29 @@ it.skipIf(process.getuid?.() === 0)('reports EACCES of the directory with its co
     expect(() => relocationAdmissionFence.assertAdmitted('repo/9::/any')).toThrow(/EACCES/)
   } finally {
     chmodSync(locked, 0o700)
+  }
+})
+
+it('keeps the broken file active, blocking after a reopen, when publishing the restore fails', () => {
+  const journal = new RelocationIntentJournal(directory)
+  writeFileSync(named('repo/1'), '{ nope')
+  const supplied = join(directory, 'supplied.txt')
+  writeFileSync(supplied, JSON.stringify(intent))
+  const failing = vi
+    .spyOn(RelocationIntentJournal.prototype, 'write')
+    .mockImplementationOnce(() => {
+      throw Object.assign(new Error('input/output error'), { code: 'EIO' })
+    })
+
+  expect(() => journal.restore('repo/1', supplied)).toThrow(/EIO|input\/output/)
+  failing.mockRestore()
+
+  expect(readFileSync(named('repo/1'), 'utf8')).toBe('{ nope')
+  const kept = readdirSync(join(directory, 'quarantine'))
+  expect(kept.some((name) => name.endsWith('.rejected'))).toBe(true)
+  // A restarted runtime reads the same directory and still refuses both ids.
+  blockInterruptedRelocations(new RelocationIntentJournal(directory), () => {})
+  for (const id of ['repo/1::/old', 'repo/1::/new']) {
+    expect(() => relocationAdmissionFence.assertAdmitted(id)).toThrow(/relocation_blocked/)
   }
 })

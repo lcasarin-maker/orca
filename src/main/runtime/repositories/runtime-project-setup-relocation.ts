@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type {
   ProjectHostSetup,
@@ -103,34 +103,18 @@ export class ProjectSetupRelocation {
     this.rescanIntents()
   }
 
-  /** Rebuilds the fence from the journal; run again after fixing whatever kept it unreadable. */
-  rescanIntents(): void {
+  private rescanIntents(): void {
     blockInterruptedRelocations(this.intents, (repoId, intent) => this.adopt(repoId, intent))
   }
 
   private adopt(repoId: string, intent: RelocationIntent | null): void {
-    if (intent) {
-      this.blocked.set(repoId, {
-        args: intent.args as ProjectHostSetupUpdateArgs,
-        relocation: {
-          repoId,
-          oldPath: intent.oldPath,
-          roots: intent.roots,
-          worktreeIdMap: new Map(intent.worktreeIdEntries),
-          chatSessionIds: intent.chatSessionIds
-        }
-      })
+    if (!intent) {
+      return
     }
-  }
-
-  /**
-   * Recovers a repo whose journal file cannot be trusted, from an operator-supplied intent that
-   * passes the same validation. The repo stays blocked either way; once restored, asking for the
-   * old path reverts it. The broken file is quarantined, not deleted.
-   */
-  restoreIntent(repoId: string, suppliedFile: string): void {
-    this.intents.restore(repoId, suppliedFile)
-    this.rescanIntents()
+    const { oldPath, roots, chatSessionIds } = intent
+    const worktreeIdMap = new Map(intent.worktreeIdEntries)
+    const relocation = { repoId, oldPath, roots, worktreeIdMap, chatSessionIds }
+    this.blocked.set(repoId, { args: intent.args as ProjectHostSetupUpdateArgs, relocation })
   }
 
   /** Strips caller-supplied relocation roots and, for a repo-backed path change, adds the proven ones. */
@@ -258,7 +242,15 @@ export class ProjectSetupRelocation {
     if (!repoId || requestedPath === undefined) {
       return
     }
-    const blocked = this.blocked.get(repoId)
+    let blocked = this.blocked.get(repoId)
+    const inbox = this.intents.inboxFile(repoId)
+    if (!blocked && inbox && existsSync(inbox)) {
+      // The operator's validated copy in the journal's restore folder is the recovery request.
+      this.intents.restore(repoId, inbox)
+      this.intents.retireInbox(repoId)
+      this.rescanIntents()
+      blocked = this.blocked.get(repoId)
+    }
     if (!blocked) {
       // A fence with no recorded authority (unreadable journal) cannot be reverted: say why.
       const held = relocationAdmissionFence.get(repoId)

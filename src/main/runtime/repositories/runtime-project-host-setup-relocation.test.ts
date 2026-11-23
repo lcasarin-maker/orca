@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { closeTestStores, createStore, testState } from '../../persistence/persistence-test-harness'
 import { withTestAgentSessionDatabase } from '../agent-session/records/agent-session-record-store-persistence.test-fixture'
 import type { Store } from '../../persistence/loading-store/store'
@@ -551,6 +552,7 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
       const file = join(intentDirectory(), readdirSync(intentDirectory())[0]!)
       const backup = join(testState.dir, 'operator-copy.json')
       copyFileSync(file, backup)
+      const inbox = join(intentDirectory(), 'restore', basename(file))
       writeFileSync(file, '{ truncated')
 
       relocationAdmissionFence.release('repo-1')
@@ -565,10 +567,14 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
       ).rejects.toThrow(/relocation_blocked:.*is unreadable/s)
       await expect(
         restarted.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
-      ).rejects.toThrow(/relocation_blocked:.*restoreIntent/s)
+      ).rejects.toThrow(/relocation_blocked:.*drop it at/s)
       expect(chatWorkspace()).toBe(MAIN_NEW)
 
-      restarted.restoreRelocationIntent('repo-1', backup)
+      mkdirSync(dirname(inbox), { recursive: true })
+      copyFileSync(backup, inbox)
+      healed = true
+      await restarted.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
+      expect(existsSync(inbox)).toBe(false)
       expect(
         readFileSync(
           join(
@@ -579,8 +585,6 @@ describe('runtime setup-update --path on a repo-backed setup (real Store + orche
           'utf8'
         )
       ).toBe('{ truncated')
-      healed = true
-      await restarted.updateSetup({ setupId: setupId(store), updates: { path: OLD } })
 
       expect(chatWorkspace()).toBe(MAIN_OLD)
       expect(runLinks()).toEqual([`chat-settled=${MAIN_OLD}`, `pty-settled=${MAIN_OLD}`])
