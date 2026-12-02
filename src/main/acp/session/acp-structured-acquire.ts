@@ -82,7 +82,7 @@ export async function acquireAcpStructuredSession(input: {
   const launchPermission = acpLaunchPermission(spec, launch.fullAccess, acquire.permissionMode)
   const prompts = new AcpStructuredPrompts(
     () => slot.lane,
-    () => childState.canAdmitAcpRequest(session)
+    () => childState.isAcpReadySession(session) && session.turns?.acceptsRequests === true
   )
   const early: (() => void)[] = []
   const whenLane = (deliver: () => void): void => {
@@ -108,7 +108,7 @@ export async function acquireAcpStructuredSession(input: {
       retryBusyPrompts: spec.agent === 'omp',
       ...(spec.signIn ? { signIn: spec.signIn } : {}),
       onPermission: (request, context) => {
-        if (!childState.canAdmitAcpPermission(session, now())) {
+        if (!childState.isAcpReadySession(session) || !session.turns?.acceptsRequests) {
           // Nobody can answer during Stop, a steer or teardown.
           return { outcome: { outcome: 'cancelled' } }
         }

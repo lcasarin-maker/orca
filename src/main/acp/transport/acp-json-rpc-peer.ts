@@ -169,8 +169,9 @@ export class AcpJsonRpcPeer {
     return this.send({ jsonrpc: '2.0', method, params })
   }
 
-  waitForIncomingReplies(): Promise<void> {
-    return this.incoming.waitForReplies()
+  /** Aborts signals; handlers still own replies. */
+  cancelIncomingRequests(): void {
+    this.incoming.cancel()
   }
 
   close(error: Error = new AcpConnectionClosedError()): void {

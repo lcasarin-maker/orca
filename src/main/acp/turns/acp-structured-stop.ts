@@ -35,8 +35,7 @@ export async function awaitAcpTurnEnd(
   session: AcpStoppableSession,
   stoppedAt: number,
   graceMs: number,
-  signal?: AbortSignal,
-  replies?: Promise<void>
+  signal?: AbortSignal
 ): Promise<void> {
   const waiting = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -48,7 +47,6 @@ export async function awaitAcpTurnEnd(
     await waitForPromiseWithSignal(
       Promise.race([
         Promise.all([
-          replies,
           session.turns.whenIdle(waiting.signal),
           turnId === null ? undefined : session.lane.whenTurnLeaves(turnId, waiting.signal)
         ]),
@@ -68,19 +66,13 @@ export async function windDownAcpTurn(
   graceMs: number
 ): Promise<void> {
   const { connection, turns } = session
-  if (connection.exited || connection.closed) {
+  if (connection.exited || connection.closed || !acpTurnInFlight(session)) {
     return
   }
-  if (turns.stoppedAt === null && acpStopHasWork(session)) {
+  if (turns.stoppedAt === null) {
     interruptAcpTurn(session)
   }
-  await awaitAcpTurnEnd(
-    session,
-    turns.stoppedAt ?? Date.now(),
-    graceMs,
-    undefined,
-    connection.waitForIncomingReplies()
-  )
+  await awaitAcpTurnEnd(session, turns.stoppedAt ?? Date.now(), graceMs)
 }
 
 export async function settleAcpPermissionTransition(

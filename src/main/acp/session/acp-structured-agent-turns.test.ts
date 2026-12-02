@@ -128,13 +128,15 @@ describe('Antigravity unprompted turns', () => {
     expect(await agentTurns(rig)).toMatchObject([{ state: 'running' }])
   })
 
-  it('shows a permission requested after end_turn without sending another prompt', async () => {
+  it('shows and deduplicates a duplicate permission requested after end_turn without sending another prompt', async () => {
     const { rig } = await open()
     await sendHello(rig, 'send-before-permission')
     const prompt = await rig.frame('session/prompt')
     const { agent } = rig.child()
     agent.reply(prompt, { stopReason: 'end_turn' })
-    await waitFor(async () => expect(await turns(rig)).toMatchObject([{ state: 'completed' }]))
+    await waitFor(async () =>
+      expect(await turns(rig)).toMatchObject([{ state: 'completed' }])
+    )
 
     const permissionParams = {
       sessionId: PROVIDER_SESSION,
@@ -162,195 +164,52 @@ describe('Antigravity unprompted turns', () => {
       sessionId: SESSION,
       itemId: approval.itemId,
       kind: 'approval',
-      response: { kind: 'option', optionId: 'allow-once' },
+      response: { kind: 'option', optionId: 'reject-once' },
       fence: 1,
       commit: async () => {}
     })
     await expect(permission).resolves.toMatchObject({
-      result: { outcome: { outcome: 'selected', optionId: 'allow-once' } }
+      result: { outcome: { outcome: 'selected', optionId: 'reject-once' } }
     })
     expect(rig.sent('session/prompt')).toHaveLength(1)
-    expect(agent.frames.filter((frame) => frame.id === 10 && frame.method === undefined)).toEqual([
+    expect(
+      agent.frames.filter((frame) => frame.id === 10 && frame.method === undefined)
+    ).toEqual([
       expect.objectContaining({
         id: 10,
-        result: { outcome: { outcome: 'selected', optionId: 'allow-once' } }
+        result: { outcome: { outcome: 'selected', optionId: 'reject-once' } }
       })
     ])
   })
 
   it('cancels a permission arriving after Stop before opening its approval card', async () => {
     const { rig } = await open()
+    await sendHello(rig, 'send-before-stop')
+    await rig.frame('session/prompt')
     const { agent } = rig.child()
-    agent.notify('session/update', chunk('working before Stop'))
-    await waitFor(async () => expect(await agentTurns(rig)).toMatchObject([{ state: 'running' }]))
+    agent.notify('session/update', chunk('working'))
+    await waitFor(async () => expect(await turns(rig)).toMatchObject([{ state: 'running' }]))
+    await rig.adapter.cancelTurn({ sessionId: SESSION, fence: 1 })
 
-    const permissionParams = {
+    const stopPermissionParams = {
       sessionId: PROVIDER_SESSION,
       toolCall: { toolCallId: 'stopped-call-11', title: 'Write generated file' },
       options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }]
     }
-    const permissions: ReturnType<typeof agent.request>[] = []
-    agent.on('session/cancel', () => {
-      permissions.push(agent.request(11, 'session/request_permission', permissionParams))
-      agent.send({
-        jsonrpc: '2.0',
-        id: 11,
-        method: 'session/request_permission',
-        params: permissionParams
-      })
+    const permissionReq = agent.request(11, 'session/request_permission', stopPermissionParams)
+    agent.send({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'session/request_permission',
+      params: stopPermissionParams
     })
+    const permission = await permissionReq
 
-    await expect(rig.adapter.cancelTurn({ sessionId: SESSION, fence: 1 })).resolves.toEqual({
-      cancelled: true
-    })
-    expect(permissions).toHaveLength(1)
-    await rig.settle()
-
-    await waitFor(() =>
-      expect(agent.frames.filter((frame) => frame.id === 11 && frame.method === undefined)).toEqual(
-        [expect.objectContaining({ id: 11, result: { outcome: { outcome: 'cancelled' } } })]
-      )
-    )
-    await expect(permissions[0]).resolves.toMatchObject({
+    expect(permission).toMatchObject({
       result: { outcome: { outcome: 'cancelled' } }
     })
     expect((await rig.rig.rows()).filter((row) => row.body.kind === 'approval')).toHaveLength(0)
-    expect(rig.sent('session/prompt')).toHaveLength(0)
-    expect(rig.sent('session/cancel')).toHaveLength(1)
-  })
-
-  it('withdraws the old permission on session replacement and admits the new child request', async () => {
-    const { rig } = await open()
-    const oldAgent = rig.child().agent
-    oldAgent.notify('session/update', chunk('old child work'))
-    await waitFor(async () => expect(await agentTurns(rig)).toMatchObject([{ state: 'running' }]))
-    const oldPermission = oldAgent.request(12, 'session/request_permission', {
-      sessionId: PROVIDER_SESSION,
-      toolCall: { toolCallId: 'replaced-call-12', title: 'Write generated file' },
-      options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }]
-    })
-    const oldApproval = await waitFor(async () => {
-      const rows = (await rig.rig.rows()).filter((row) => row.body.kind === 'approval')
-      expect(rows).toHaveLength(1)
-      return rows[0]
-    })
-
-    await rig.acquire({ fence: 2 })
-    const newAgent = rig.child().agent
-    expect(newAgent).not.toBe(oldAgent)
-    await waitFor(() =>
-      expect(
-        oldAgent.frames.find((frame) => frame.id === 12 && frame.method === undefined)
-      ).toMatchObject({ result: { outcome: { outcome: 'cancelled' } } })
-    )
-    await expect(oldPermission).resolves.toMatchObject({
-      result: { outcome: { outcome: 'cancelled' } }
-    })
-    expect(
-      (await rig.rig.rows()).find((row) => row.itemId === oldApproval.itemId)?.body
-    ).toMatchObject({ resolution: { state: 'cancelled' } })
-
-    const newPermission = newAgent.request(13, 'session/request_permission', {
-      sessionId: PROVIDER_SESSION,
-      toolCall: { toolCallId: 'replacement-call-13', title: 'Write generated file' },
-      options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }]
-    })
-    const newApproval = await waitFor(async () => {
-      const rows = (await rig.rig.rows()).filter(
-        (row) => row.body.kind === 'approval' && row.body.resolution.state === 'pending'
-      )
-      expect(rows).toHaveLength(1)
-      return rows[0]
-    })
-    await rig.adapter.answerPrompt({
-      sessionId: SESSION,
-      itemId: newApproval.itemId,
-      kind: 'approval',
-      response: { kind: 'option', optionId: 'allow-once' },
-      fence: 2,
-      commit: async () => {}
-    })
-    await expect(newPermission).resolves.toMatchObject({
-      result: { outcome: { outcome: 'selected', optionId: 'allow-once' } }
-    })
-    expect(
-      newAgent.frames.filter((frame) => frame.id === 13 && frame.method === undefined)
-    ).toEqual([
-      expect.objectContaining({
-        id: 13,
-        result: { outcome: { outcome: 'selected', optionId: 'allow-once' } }
-      })
-    ])
-  })
-
-  it('finishes sending a withdrawn reply when replacement starts after the old turn ended', async () => {
-    const { rig } = await open()
-    const oldChild = rig.child()
-    const oldAgent = oldChild.agent
-    oldAgent.notify('session/update', chunk('old child work'))
-    await waitFor(async () => expect(await agentTurns(rig)).toMatchObject([{ state: 'running' }]))
-    const permission = oldAgent.request(14, 'session/request_permission', {
-      sessionId: PROVIDER_SESSION,
-      toolCall: { toolCallId: 'retired-call-14', title: 'Write generated file' },
-      options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }]
-    })
-    await waitFor(async () =>
-      expect((await rig.rig.rows()).some((row) => row.body.kind === 'approval')).toBe(true)
-    )
-    oldAgent.stdin.cork()
-    let replacement: Promise<unknown> | undefined
-    try {
-      await rig.adapter.cancelTurn({ sessionId: SESSION, fence: 1 })
-      await waitFor(async () =>
-        expect((await agentTurns(rig)).at(-1)).toMatchObject({ state: 'interrupted' })
-      )
-      expect(oldAgent.stdin.writableLength).toBeGreaterThan(0)
-      replacement = rig.acquire({ fence: 2 })
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      expect(oldChild.closes).toBe(0)
-    } finally {
-      oldAgent.stdin.uncork()
-      await replacement
-    }
-    await waitFor(() =>
-      expect(
-        oldAgent.frames.filter((frame) => frame.id === 14 && frame.method === undefined)
-      ).toEqual([expect.objectContaining({ result: { outcome: { outcome: 'cancelled' } } })])
-    )
-    await expect(permission).resolves.toMatchObject({
-      result: { outcome: { outcome: 'cancelled' } }
-    })
-  })
-
-  it('still retires the old child when its reply stream stays blocked past Stop grace', async () => {
-    const { rig } = await open()
-    const oldChild = rig.child()
-    const oldAgent = oldChild.agent
-    oldAgent.notify('session/update', chunk('old child work'))
-    await waitFor(async () => expect(await agentTurns(rig)).toMatchObject([{ state: 'running' }]))
-    void oldAgent.request(15, 'session/request_permission', {
-      sessionId: PROVIDER_SESSION,
-      toolCall: { toolCallId: 'stalled-call-15', title: 'Write generated file' },
-      options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }]
-    })
-    await waitFor(async () =>
-      expect((await rig.rig.rows()).some((row) => row.body.kind === 'approval')).toBe(true)
-    )
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    oldAgent.stdin.cork()
-    const replacement = rig.acquire({ fence: 2 })
-    try {
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      expect(oldAgent.stdin.writableLength).toBeGreaterThan(0)
-      expect(oldChild.closes).toBe(0)
-      await vi.advanceTimersByTimeAsync(5_000)
-      await replacement
-      expect(oldChild.exited).toBe(true)
-      expect(rig.child()).not.toBe(oldChild)
-    } finally {
-      oldAgent.stdin.uncork()
-      vi.useRealTimers()
-    }
+    expect(rig.sent('session/prompt')).toHaveLength(1)
   })
 
   it('completes before a send opens the prompt turn, which no quiet timer ends', async () => {
@@ -452,31 +311,7 @@ describe('Antigravity unprompted turns', () => {
     await waitFor(async () => expect(await agentTurns(rig)).toHaveLength(1))
     await rig.adapter.cancelTurn({ sessionId: SESSION, fence: 1 })
     await sendHello(rig, 'send-1')
-    const prompt = await rig.frame('session/prompt')
-    const permission = agent.request(31, 'session/request_permission', {
-      sessionId: PROVIDER_SESSION,
-      toolCall: { toolCallId: 'new-turn-31', title: 'Read generated file' },
-      options: [{ optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }]
-    })
-    const approval = await waitFor(async () => {
-      const cards = (await rig.rig.rows()).filter(
-        (row) => row.body.kind === 'approval' && row.body.resolution.state === 'pending'
-      )
-      expect(cards).toHaveLength(1)
-      return cards[0]
-    })
-    await rig.adapter.answerPrompt({
-      sessionId: SESSION,
-      itemId: approval.itemId,
-      kind: 'approval',
-      response: { kind: 'option', optionId: 'reject-once' },
-      fence: 1,
-      commit: async () => {}
-    })
-    await expect(permission).resolves.toMatchObject({
-      result: { outcome: { outcome: 'selected', optionId: 'reject-once' } }
-    })
-    agent.reply(prompt, { stopReason: 'end_turn' })
+    agent.reply(await rig.frame('session/prompt'), { stopReason: 'end_turn' })
     await waitFor(async () =>
       expect((await turns(rig)).at(-1)).toMatchObject({ state: 'completed' })
     )

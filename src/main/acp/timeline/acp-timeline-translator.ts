@@ -62,9 +62,11 @@ export class AcpTimelineTranslator {
     this.providerSessionId = options.sessionId
     this.injectsPromptIdentity = this.dialect.injectedPromptIdentity === true
     this.failures = new AcpTurnFailures(options.sessionId, this.dialect, options.agentName)
-    const tools = this.ownership.tools
-    this.backgroundTasks = new AcpBackgroundTaskTimeline((callId) => tools.join(callId))
+    this.backgroundTasks = new AcpBackgroundTaskTimeline((callId) =>
+      this.ownership.tools.join(callId)
+    )
     this.prompts = new AcpPromptTurns(options.sessionId, this.dialect, options.agentName)
+    const tools = this.ownership.tools
     this.children = new AcpChildSessions(options.sessionId, this.dialect, this.subagents, tools)
     this.agentTurns = new AcpAgentTurns(this.dialect, tools, this.backgroundTasks)
   }
@@ -100,8 +102,6 @@ export class AcpTimelineTranslator {
   }
 
   isSyntheticBackgroundTask = (taskId: string): boolean => this.ownership.tools.backgrounds(taskId)
-
-  agentStopInGrace = (at: number): boolean => this.agentTurns.withinStopGrace(at)
 
   agentTurnCalls = (): 'none' | 'running' | null => this.agentTurns.calls(this.activeTurn)
 
