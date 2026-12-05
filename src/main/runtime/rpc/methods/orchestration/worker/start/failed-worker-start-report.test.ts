@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { PluginHookDeniedError } from '../../../../../../plugins/hooks/plugin-hook-dispatch'
 import { createOrchestrationWorkerReleaseHarness } from '../testing/worker-release.test-support'
 
 describe('a worker-start that fails', () => {
@@ -25,6 +26,26 @@ describe('a worker-start that fails', () => {
       'is gone (it never started: The host is already running as many terminals as Orca allows.)'
     )
     expect(mail[0]?.body).not.toContain('still open')
+  })
+
+  it('reports a plugin refusal without exposing its denial credentials', async () => {
+    h.setup()
+    const token = `ghp_${'a1B2c3D4e5'.repeat(4)}`
+    vi.spyOn(h.runtime, 'createTerminal').mockRejectedValue(
+      new PluginHookDeniedError('agent.launch.before', 'acme.guard', `refused ${token}`)
+    )
+    const task = h.db.createTask({ spec: 'watch CI and merge', runId: h.activeRunId })
+    const receipt = await h.call('orchestration.workerStart', {
+      task: task.id,
+      from: 'term_coord',
+      agent: 'claude'
+    })
+    expect(receipt).toMatchObject({
+      state: 'failed',
+      blockedReason: 'denied_by_plugin',
+      blockedBy: { event: 'agent.launch.before', pluginKey: 'acme.guard' }
+    })
+    expect(JSON.stringify(receipt)).not.toContain(token)
   })
 
   it('treats a reuse start that failed before binding as never started', async () => {

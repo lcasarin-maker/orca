@@ -1,3 +1,4 @@
+import { isWorkerStartTimeoutWithinTimerLimit } from '../../../../../../../../shared/orchestration/orchestration-timing-budgets'
 import { isTuiAgent } from '../../../../../../../../shared/agent-launch/catalog/tui-agent-config'
 import {
   isTuiAgentEnabled,
@@ -178,5 +179,14 @@ function resolveWorkerStartAgent(args: {
       preferences: undefined,
       receipt: createWorkerLaunchReceipt({ agent: null })
     }
+  }
+}
+
+export function assertFederatedWorkerStartTimeout(timeoutMs: number | undefined): void {
+  if (!isWorkerStartTimeoutWithinTimerLimit(timeoutMs)) {
+    throw new OrchestrationError(
+      'invalid_argument',
+      '--timeout-ms is too large for worker-start transport grace; the derived timeout must fit within the timer limit.'
+    )
   }
 }
