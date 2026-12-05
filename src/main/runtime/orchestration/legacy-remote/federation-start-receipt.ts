@@ -1,3 +1,7 @@
+import {
+  scrubWorkerStartText,
+  workerStartDenial
+} from '../../rpc/methods/orchestration/worker/start/worker-start-denial'
 import { formatTerminalStartFailure } from '../../../../shared/terminal/pty/lifecycle/terminal-start-failure'
 import type { OrchestrationDb } from '../db/orchestration-db'
 import { isFederationEffectUnknown } from './federation-effects'
@@ -13,10 +17,12 @@ export function failFederatedAttachmentWithReceipt(args: {
   setup: WorkerSetupReceipt
   launch: OrchestrationWorkerLaunchReceipt
 }): unknown {
-  const reason =
+  const denial = workerStartDenial(args.error)
+  const reason = scrubWorkerStartText(
     formatTerminalStartFailure(args.error) ??
-    (args.error instanceof Error ? args.error.message : String(args.error))
-  const unknown = isFederationEffectUnknown(args.error, args.failedStage)
+      (args.error instanceof Error ? args.error.message : String(args.error))
+  )
+  const unknown = !denial && isFederationEffectUnknown(args.error, args.failedStage)
   const attachment = args.db.failRemoteAttachment(
     args.dispatchId,
     args.failedStage,
@@ -30,6 +36,7 @@ export function failFederatedAttachmentWithReceipt(args: {
     runtimeEpoch: args.runtimeEpoch,
     failedStage: args.failedStage,
     lastError: reason,
+    ...denial,
     setup: args.setup,
     launch: args.launch,
     effects: JSON.parse(attachment.effects) as unknown[],

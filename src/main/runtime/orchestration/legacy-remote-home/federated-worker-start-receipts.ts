@@ -1,3 +1,5 @@
+import { scrubWorkerStartText } from '../../rpc/methods/orchestration/worker/start/worker-start-denial'
+import type { RemoteFederatedWorkerStartReceipt } from './federated-attach-receipt'
 import type { OrchestrationWorkerLaunchReceipt } from '../../rpc/methods/orchestration/worker/start/launch/worker-launch-preferences'
 
 export function isKnownRemoteStartFailure(code: string): boolean {
@@ -27,6 +29,8 @@ export function federatedFailedReceipt(
     setup?: { state: string }
     effects?: unknown[]
     residualResources?: unknown[]
+    blockedReason?: 'denied_by_plugin'
+    blockedBy?: { event: string; pluginKey: string; reason: string }
   }
 ): unknown {
   return {
@@ -64,5 +68,19 @@ export function federatedUnknownReceipt(
       `orca orchestration worker-show --dispatch ${worker.dispatch_id} --json`,
       `orca orchestration worker-abandon --dispatch ${worker.dispatch_id} --json`
     ]
+  }
+}
+
+export function remoteWorkerStartDenial(remote: RemoteFederatedWorkerStartReceipt) {
+  if (!remote.blockedReason || !remote.blockedBy) {
+    return undefined
+  }
+  return {
+    blockedReason: remote.blockedReason,
+    blockedBy: {
+      event: remote.blockedBy.event,
+      pluginKey: scrubWorkerStartText(remote.blockedBy.pluginKey),
+      reason: scrubWorkerStartText(remote.blockedBy.reason)
+    }
   }
 }

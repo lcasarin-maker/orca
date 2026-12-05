@@ -1,3 +1,4 @@
+import { workerAcquiredAccountForDispatch } from '../../../../../orchestration/workers/lifecycle/worker-acquired-account'
 import { parseWorkerTerminalHostScope } from '../../../../../../../shared/orchestration/workers/worker-terminal-host-scope'
 import type { RuntimeTerminalInteractiveWait } from '../../../../../../../shared/terminal/runtime/runtime-terminal-contracts'
 import type { WorkerTerminalReleaseRuntime } from '../../../../../orchestration/terminal-authority/release/worker-terminal-release-runtime'
@@ -177,6 +178,11 @@ export async function showContextOnlyWorker(
   return {
     dispatch: exposeDispatchContext(dispatch),
     worker: exposeContextOnlyWorker(dispatch),
+    currentSessionAccount: workerAcquiredAccountForDispatch(
+      db,
+      dispatch.id,
+      dispatch.assignee_handle
+    ),
     projection: projectFleetWorker(runtime, db, dispatch.id),
     terminal: observation.exact ? observation.terminal : null,
     observation: exposeObservation(observation),

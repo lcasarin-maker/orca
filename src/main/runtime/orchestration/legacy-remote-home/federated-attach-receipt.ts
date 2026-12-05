@@ -1,3 +1,4 @@
+import { isPluginHookName } from '../../../../shared/plugins/contributions/plugin-hook-contribution'
 import type { OrchestrationWorkerLaunchReceipt } from '../../rpc/methods/orchestration/worker/start/launch/worker-launch-preferences'
 
 export type RemoteFederatedWorkerStartReceipt = {
@@ -12,6 +13,8 @@ export type RemoteFederatedWorkerStartReceipt = {
   residualResources?: unknown[]
   failedStage?: string
   lastError?: string
+  blockedReason?: 'denied_by_plugin'
+  blockedBy?: { event: string; pluginKey: string; reason: string }
 }
 
 export type ReadyRemoteFederatedWorkerStartReceipt = RemoteFederatedWorkerStartReceipt & {
@@ -34,6 +37,17 @@ export function parseRemoteFederatedWorkerStartReceipt(
       !isNonEmptyString(value.terminalHandle))
   ) {
     throw new Error('The worker server returned an invalid ready receipt.')
+  }
+  if (
+    value.blockedReason !== undefined &&
+    (value.blockedReason !== 'denied_by_plugin' ||
+      !isRecord(value.blockedBy) ||
+      typeof value.blockedBy.event !== 'string' ||
+      !isPluginHookName(value.blockedBy.event) ||
+      typeof value.blockedBy.pluginKey !== 'string' ||
+      typeof value.blockedBy.reason !== 'string')
+  ) {
+    throw new Error('The worker server returned an invalid denial receipt.')
   }
   return value as RemoteFederatedWorkerStartReceipt
 }

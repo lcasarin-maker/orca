@@ -11,6 +11,7 @@ import type {
 
 type WorkerShowFields = {
   dispatchId: string
+  currentSessionAccount?: string
   taskId?: string
   runId?: string
   followUpOf?: string
@@ -39,6 +40,9 @@ export const WORKER_SHOW_VIEW: OrchestrationAgentView<WorkerShowResult, WorkerSh
     const wait = value.observation?.agentWait
     return {
       dispatchId: value.dispatch?.id ?? value.worker.dispatchId ?? 'unknown',
+      currentSessionAccount: value.currentSessionAccount
+        ? `${value.currentSessionAccount.provider}:${value.currentSessionAccount.accountId}`
+        : undefined,
       taskId: value.dispatch?.taskId,
       runId: value.dispatch?.runId ?? value.projection?.runId,
       followUpOf: value.dispatch?.followUpOf ?? undefined,

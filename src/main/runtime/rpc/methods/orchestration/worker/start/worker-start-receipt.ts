@@ -11,8 +11,7 @@ import {
 } from './placement/worker-placement-topology'
 import type { OrchestrationWorkerLaunchReceipt } from './launch/worker-launch-preferences'
 import type { AgentLaunchModeReceipt as WorkerStartModeReceipt } from '../../../../../../../shared/agent-launch/contracts/agent-launch-intent'
-import { replaceDispatchCapabilities } from '../../../../../orchestration/terminal-authority/views/worker-terminal-redaction'
-import { redactString } from '../../../../../../../shared/observability/redactor'
+import { scrubWorkerStartText, workerStartDenial } from './worker-start-denial'
 
 type WorkerStartFailureArgs = {
   runtime: OrcaRuntimeService
@@ -78,14 +77,12 @@ export async function failWorkerStartWithReceipt(args: WorkerStartFailureArgs): 
 }
 
 function failedWorkerStartReceipt(args: WorkerStartFailureArgs): unknown {
-  // A launch's printed output can echo its injected capability or other secrets; the receipt must never carry them.
-  const reason = redactString(
-    replaceDispatchCapabilities(
-      formatTerminalStartFailure(args.error) ??
-        (args.error instanceof Error ? args.error.message : String(args.error))
-    ).value
+  const denial = workerStartDenial(args.error)
+  const reason = scrubWorkerStartText(
+    formatTerminalStartFailure(args.error) ??
+      (args.error instanceof Error ? args.error.message : String(args.error))
   )
-  const unknown = isUnknownWorkerStartOutcome(args.error, args.failedStage)
+  const unknown = !denial && isUnknownWorkerStartOutcome(args.error, args.failedStage)
   const worker = unknown
     ? args.db.markWorkerStartUnknown(args.dispatchId, args.failedStage, reason)
     : args.db.failWorkerStart(args.dispatchId, args.failedStage, reason)
@@ -110,6 +107,7 @@ function failedWorkerStartReceipt(args: WorkerStartFailureArgs): unknown {
     stage: worker.stage,
     failedStage: args.failedStage,
     lastError: reason,
+    ...denial,
     setup: args.setup,
     launch: args.launch,
     mode: args.mode,

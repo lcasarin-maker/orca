@@ -508,6 +508,10 @@ orca agent hooks on --json
 orca agent hooks off --json
 ```
 
+## Orchestration workers
+
+A worker inspection and `worker-list --full` include the validated account of the currently running session, not a historical dispatch account, when available. An absent account is unknown; paired-server records do not yet synchronize this field.
+
 ## Agent habits
 
 - Prefer `--json` for automation and agent calls.

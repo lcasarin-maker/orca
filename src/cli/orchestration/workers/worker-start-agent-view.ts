@@ -44,6 +44,8 @@ type WorkerStartFields = {
   terminal?: string
   workspace?: string
   failedStage?: string
+  blockedReason?: string
+  blockedBy?: WorkerStartReceipt['blockedBy']
   lastError?: string
   warning?: string
   residualResources?: string[]
@@ -77,6 +79,8 @@ export const WORKER_START_VIEW: OrchestrationAgentView<WorkerStartAgentReceipt, 
         terminal: findEffectId(value.effects, 'terminal', 'agent'),
         workspace: findEffectId(value.effects, 'worktree'),
         failedStage: value.failedStage,
+        blockedReason: value.blockedReason,
+        blockedBy: value.blockedBy,
         lastError: unobserved ? undefined : value.lastError,
         warning: value.lastError ? undefined : value.warning,
         // Its terminal is the live worker, and abandon or a screen read would invite a retry.
