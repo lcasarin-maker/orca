@@ -5,6 +5,7 @@ import {
   type AgentProviderSessionMetadata
 } from '../../../shared/agent-session/lifecycle/agent-session-resume'
 
+import type * as Calls from './runtime-host-service-calls'
 import type { RuntimeConstructionBindings as HostBindings } from './runtime-construction-dependencies'
 
 import { OrcaRuntimeWithTerminalDrivers } from '../terminal/driver/terminal-driver-resources'
@@ -12,6 +13,9 @@ import { OrcaRuntimeWithTerminalDrivers } from '../terminal/driver/terminal-driv
 import type { AgentStatusIpcPayload } from '../../../shared/agent-status/contracts/agent-status-ipc-payload'
 
 export abstract class RuntimeAgentStatusSources extends OrcaRuntimeWithTerminalDrivers {
+  abstract openAgentSessionRecordStore(): Calls.OpenAgentSessionRecordStoreResult
+  abstract notifyWorktreeFolderRenamed(...args: Calls.WorktreeFolderRenamedArgs): void
+
   protected getPaneAgentIdentityFn: HostBindings['getPaneAgentIdentity'] | null = null
 
   readPaneAgentIdentity(

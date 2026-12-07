@@ -56,6 +56,7 @@ function makeController(cloned: Repo) {
     invalidateResolvedWorktrees: vi.fn(),
     invalidateWorktreeScan: vi.fn(),
     notifyReposChanged: vi.fn(),
+    notifyWorktreeFolderRenamed: vi.fn(),
     enqueueRepositoryMetadata: vi.fn(),
     resolveRepositoryMetadata: vi.fn().mockResolvedValue(true),
     countLiveTerminalsForRepo: () => 0

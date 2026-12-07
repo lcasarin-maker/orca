@@ -30,6 +30,11 @@ import { runWorktreeChangeInvalidators } from '../../ipc/worktrees/listing/workt
 import { prepareLocalWorktreeRootForRepo } from '../../workspaces/creation/worktree-root-preparation'
 import { updateProjectHostSetupWithProvenKind } from '../../workspaces/catalog/folder-repo-git-conversion'
 import type { RuntimeStore } from '../construction/runtime-store-contract'
+import {
+  ProjectSetupRelocation,
+  type RelocationLinkDependencies
+} from './runtime-project-setup-relocation'
+import type { RelocationStoreAccess } from './runtime-project-relocation-links'
 import { readAllWorktreeMetaForRepo } from '../../persistence/host-qualified-worktree-meta'
 import { readCurrentGitRemoteIdentity } from '../../workspaces/catalog/repo-git-remote-identity'
 import {
@@ -50,16 +55,18 @@ import {
   type ProjectHostSetupTarget
 } from '../../../shared/project/host-setup/project-host-setup-target'
 
-type RuntimeProjectHostSetupDependencies = RepositoryMetadataOwner & {
-  getStore: () => RuntimeStore | null
-  listRepos: () => Repo[]
-  addRepo: (path: string, kind: 'folder' | 'git', hostId: ExecutionHostId) => Promise<Repo>
-  cloneRepo: (args: ProjectHostSetupCloneArgs) => Promise<Repo>
-  invalidateResolvedWorktrees: () => void
-  invalidateWorktreeScan: (repoId: string) => void
-  notifyReposChanged: () => void
-  countLiveTerminalsForRepo: (repo: Repo) => number
-}
+type RuntimeProjectHostSetupDependencies = RepositoryMetadataOwner &
+  RelocationLinkDependencies &
+  RelocationStoreAccess & {
+    getStore: () => RuntimeStore | null
+    listRepos: () => Repo[]
+    addRepo: (path: string, kind: 'folder' | 'git', hostId: ExecutionHostId) => Promise<Repo>
+    cloneRepo: (args: ProjectHostSetupCloneArgs) => Promise<Repo>
+    invalidateResolvedWorktrees: () => void
+    invalidateWorktreeScan: (repoId: string) => void
+    notifyReposChanged: () => void
+    countLiveTerminalsForRepo: (repo: Repo) => number
+  }
 
 // cloneRepo runs locally; accepting SSH would register the client's checkout as a remote repo.
 function assertCloneHostIsSupported(hostId: ExecutionHostId | null | undefined): void {
@@ -71,16 +78,22 @@ function assertCloneHostIsSupported(hostId: ExecutionHostId | null | undefined):
   )
 }
 
-function sshTargetNotServedError(connectionId: string): SshHostNotServedError {
-  return new SshHostNotServedError(connectionId, SERVER_SSH_PROJECT_ADD_UNAVAILABLE_MESSAGE)
-}
+const sshTargetNotServedError = (connectionId: string): SshHostNotServedError =>
+  new SshHostNotServedError(connectionId, SERVER_SSH_PROJECT_ADD_UNAVAILABLE_MESSAGE)
 
 export class RuntimeProjectHostSetupController {
-  constructor(private readonly deps: RuntimeProjectHostSetupDependencies) {}
+  private readonly relocation: ProjectSetupRelocation
 
-  listProjects(): Project[] {
-    return this.deps.getStore()?.getProjects?.() ?? []
+  constructor(private readonly deps: RuntimeProjectHostSetupDependencies) {
+    this.relocation = new ProjectSetupRelocation({
+      ...deps,
+      listSetups: () => this.listSetups()
+    })
   }
+
+  whenRelocationIntentsReady = (): Promise<void> => this.relocation.whenIntentsReady()
+
+  listProjects = (): Project[] => this.deps.getStore()?.getProjects?.() ?? []
 
   updateProject(projectId: string, updates: ProjectUpdateArgs['updates']): Project {
     const store = this.deps.getStore()
@@ -178,20 +191,23 @@ export class RuntimeProjectHostSetupController {
   private async finishSetupUpdate(
     store: RuntimeStore,
     updateProjectHostSetup: NonNullable<RuntimeStore['updateProjectHostSetup']>,
-    args: ProjectHostSetupUpdateArgs
+    rawArgs: ProjectHostSetupUpdateArgs
   ): Promise<ProjectHostSetupUpdateResult> {
-    const result = await updateProjectHostSetupWithProvenKind(
-      store,
-      (setupArgs) => {
-        assertWslMoveHostSetupIdWritable(store, setupArgs)
-        return updateProjectHostSetup(setupArgs)
-      },
-      args,
-      true
+    const result = await this.relocation.update(store, updateProjectHostSetup, rawArgs, (args) =>
+      updateProjectHostSetupWithProvenKind(
+        store,
+        (setupArgs) => {
+          assertWslMoveHostSetupIdWritable(store, setupArgs)
+          return updateProjectHostSetup(setupArgs)
+        },
+        args,
+        true
+      )
     )
     if (!result) {
-      throw new Error(`Project host setup not found: ${args.setupId}`)
+      throw new Error(`Project host setup not found: ${rawArgs.setupId}`)
     }
+    const args = rawArgs
     if ('worktreeBasePath' in args.updates && result.repo) {
       void prepareLocalWorktreeRootForRepo(store, result.repo)
       invalidateAuthorizedRootsCache()

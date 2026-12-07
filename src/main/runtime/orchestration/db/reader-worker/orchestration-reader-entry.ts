@@ -5,6 +5,10 @@ import { parentPort } from 'node:worker_threads'
 import Database from '../../../../sqlite/sync-database'
 import { installWorkerSendLedger } from '../../../../worker-threads/worker-send-ledger'
 import { readConnectorWorkerCandidates } from '../connector-workers/connector-worker-candidates'
+import {
+  assertNoLiveWorkersInRelocation,
+  relocateOrchestrationHistoryOnConnection
+} from '../../../../persistence/tracking-repos/repo-orchestration-relocation'
 import type { OrchestrationDbConnection } from '../orchestration-db'
 import type {
   OrchestrationReaderRequest,
@@ -32,6 +36,20 @@ export function handleOrchestrationRead(
   request: OrchestrationReaderRequest
 ): OrchestrationReaderResponse {
   try {
+    if (request.read === 'relocateOrchestration' && request.args.op === 'relocate') {
+      const writable = new Database(request.path, {
+        fileMustExist: true,
+        timeout: BUSY_TIMEOUT_MS
+      })
+      try {
+        relocateOrchestrationHistoryOnConnection(writable, {
+          worktreeIdMap: new Map(request.args.entries)
+        })
+      } finally {
+        writable.close()
+      }
+      return { id: request.id, ok: true, value: null }
+    }
     const connection = connectionFor(request.path)
     // One snapshot per read, so its queries agree; it ends before the answer leaves.
     connection.db.exec('BEGIN')
@@ -58,6 +76,11 @@ function runRead(
   switch (request.read) {
     case 'connectorWorkerCandidates':
       return readConnectorWorkerCandidates(connection, request.args.sessionIds, request.args.now)
+    case 'relocateOrchestration':
+      assertNoLiveWorkersInRelocation(connection.db, {
+        worktreeIdMap: new Map(request.args.entries)
+      })
+      return null
   }
 }
 

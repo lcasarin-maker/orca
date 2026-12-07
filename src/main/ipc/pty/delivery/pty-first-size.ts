@@ -40,3 +40,24 @@ export function paneSize(
   }
   return session?.terminalLayoutsByTabId?.[pane.tabId]?.lastGridsByLeafId?.[pane.leafId]
 }
+
+export function workspacePtyFirstSize(args: {
+  session: WorkspaceSessionState | null | undefined
+  workspaceId: string
+  pane: { tabId?: string; leafId?: string; initialSize?: PtyGridSize }
+  targetGroupId?: string
+  mobileGroupId?: string
+  singleGroup?: PtyGridSize
+  groups?: Record<string, PtyGridSize>
+}): PtyGridSize {
+  const groupId =
+    args.targetGroupId ??
+    args.mobileGroupId ??
+    args.session?.activeGroupIdByWorktree?.[args.workspaceId]
+  return resolvePtyFirstSize({
+    pane: paneSize(args.session, args.pane),
+    group: groupId ? args.groups?.[groupId] : undefined,
+    singleGroup:
+      (args.session?.tabGroups?.[args.workspaceId]?.length ?? 0) <= 1 ? args.singleGroup : undefined
+  })
+}

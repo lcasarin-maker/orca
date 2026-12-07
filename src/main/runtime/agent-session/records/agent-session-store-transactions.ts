@@ -1,3 +1,4 @@
+import { relocationAdmissionFence } from '../../relocation-admission-fence'
 import { AgentSessionConversationKeyIndexes } from './agent-session-conversation-key-index'
 import { AgentSessionRecordsChanged } from './agent-session-records-changed'
 import { AgentSessionLeaseHolderIndex } from './agent-session-lease-holder-index'
@@ -128,7 +129,8 @@ export class AgentSessionStoreTransactions {
 
   private executeMutation<T>(input: AgentSessionStoreMutation, check?: () => void): Promise<T> {
     const run = this.queue.then(async () => {
-      check?.()
+      // A chat admitted while its workspace id is in transit would leave mixed ids behind.
+      relocationAdmissionFence.assertMutationAdmitted(input, check)
       if (this.readOnly && input.kind === 'command' && input.command.kind === 'restart') {
         const next = copyAgentSessionStoreCache(this.published)
         const result = applyAgentSessionStoreCommand(next, input.command)

@@ -16,6 +16,9 @@ import type { OrcaRuntimeWithResolveWorktreeRemovalTarget as ResolveWorktreeRemo
 import type { OrcaRuntimeWithReconcileHeadlessMobileSessionBrowserTabs as ReconcileHeadlessMobileSessionBrowserTabs } from '../session-lifecycle/projection/reconcile-headless-mobile-session-browser-tabs'
 import type { OrcaRuntimeWithResolveBrowserNetworkExecutionHostForWorktree as ResolveBrowserNetworkExecutionHostForWorktree } from '../terminal/launch/terminal-workspace-scope'
 
+import type { AgentSessionRecordStore } from '../agent-session/records/agent-session-record-store'
+
+export type OpenAgentSessionRecordStoreResult = Promise<AgentSessionRecordStore>
 export type GetPtyLivenessVerdictArgs = Parameters<
   MarkPtyLivenessUnverifiable['getPtyLivenessVerdict']
 >
@@ -117,3 +120,8 @@ export type FinishGroupFolderCreation = NonNullable<
   RuntimeProjectGroupDependencies['finishFolderCreation']
 >
 export type AcquireFileWatcherRemoval = RuntimeProjectGroupDependencies['acquireFileWatcherRemoval']
+export type WorktreeFolderRenamedArgs = [
+  repoId: string,
+  oldWorktreeId: string,
+  newWorktreeId: string
+]

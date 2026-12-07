@@ -17,7 +17,8 @@ import type {
   OrchestrationReadName,
   OrchestrationReaderRequest,
   OrchestrationReaderResponse,
-  OrchestrationReads
+  OrchestrationReads,
+  OrchestrationRelocationOp
 } from './orchestration-reader-protocol'
 
 const WORKER_ENTRY_FILENAME = 'orchestration-reader-entry.js'
@@ -106,6 +107,27 @@ export class OrchestrationReaderClient {
     }
     // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the thread answers `read` with its own value type.
     return response.value as OrchestrationReads[K]['value']
+  }
+
+  /** Runs a relocation worker check or rewrite on the orchestration database off the main thread. */
+  async relocate(
+    path: string,
+    op: OrchestrationRelocationOp,
+    entries: [string, string][]
+  ): Promise<void> {
+    if (!path || path === ':memory:') {
+      return
+    }
+    const response = await this.queue.dispatch(
+      (id) => ({ id, path, read: 'relocateOrchestration', args: { op, entries } }),
+      this.timeoutMs,
+      undefined,
+      undefined,
+      true
+    )
+    if (!response.ok) {
+      throw new Error(response.error)
+    }
   }
 
   dispose(): void {

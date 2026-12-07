@@ -113,7 +113,10 @@ export type ProjectHostSetupUpdateArgs = ProjectHostSetupTarget & {
       | 'gitUsername'
       | 'kind'
     >
-  >
+  > & {
+    /** Runtime-internal: moved trees that re-key with a repo-backed path change, which is refused without it. Never read from RPC input. */
+    relocationRoots?: readonly { from: string; to: string }[]
+  }
 }
 
 export type ProjectHostSetupDeleteArgs = ProjectHostSetupTarget & {

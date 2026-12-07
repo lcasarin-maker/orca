@@ -1,6 +1,7 @@
 import type { AgentSessionStoreCommand } from './agent-session-store-command'
 import type { AgentSessionStoreTransactions } from './agent-session-store-transactions'
 import type { AgentSessionRecordCommand } from './agent-session-record-command'
+import type { ExecutionHostId } from '../../../../shared/execution-host/execution-host'
 
 export abstract class AgentSessionRecordPublication {
   constructor(protected readonly transactions: AgentSessionStoreTransactions) {}
@@ -38,6 +39,17 @@ export abstract class AgentSessionRecordPublication {
   recordStamp = (sessionId: string): object | undefined =>
     this.transactions.state.records.get(sessionId) ??
     this.transactions.state.unreadableRecords.get(sessionId)
+
+  /**
+   * Re-points settled chats to relocated workspace ids in one journal transaction, keeping each
+   * session id and transcript. Rejects while a moved chat is live or busy, or a destination id
+   * already holds a chat; repeating a finished move changes nothing.
+   */
+  relocateWorkspaces = (
+    executionHostId: ExecutionHostId,
+    moves: readonly (readonly [oldWorkspaceId: string, newWorkspaceId: string])[],
+    sessionIds?: readonly string[]
+  ) => this.commitStoreCommand({ kind: 'relocate-workspaces', executionHostId, moves, sessionIds })
 
   protected commitRecordCommand<C extends AgentSessionRecordCommand>(
     id: string,

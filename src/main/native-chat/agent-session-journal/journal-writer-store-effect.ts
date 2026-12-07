@@ -10,6 +10,7 @@ import { resolveJournalWriterStoreMutation } from './journal-writer-store-mutati
 import { commitAgentSessionPublicationFence } from '../../runtime/agent-session/agent-session-publication-fence'
 import { markJournalChatForgotten } from './journal-forgotten-chats'
 import { absorbForgottenJournalLegacyChat } from './database/journal-legacy-compare'
+import { relocateJournalWorkspaceLinks } from './journal-workspace-relocation'
 import { forgetJournalConnectorReplies } from './connector-replies/journal-connector-replies'
 
 export function applyJournalWriterStoreEffect(
@@ -29,6 +30,10 @@ export function applyJournalWriterStoreEffect(
     effect.mutation.runtime
   )
   const input = effect.mutation.input
+  if (input.kind === 'command' && input.command.kind === 'relocate-workspaces') {
+    // Same transaction as the record rows: a chat never shows two workspaces.
+    relocateJournalWorkspaceLinks(db, resolved.value)
+  }
   if (input.kind === 'command' && input.command.kind === 'tab-visibility') {
     commitAgentSessionPublicationFence(input.command.writerFence)
   }

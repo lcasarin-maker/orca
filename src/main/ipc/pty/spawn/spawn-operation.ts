@@ -1,3 +1,4 @@
+import { relocationAdmissionFence } from '../../../runtime/relocation-admission-fence'
 import type { PaneSpawnOperation } from '../pane/pane-spawn-operation'
 import type { AdoptStablePaneArgs } from '../ipc/spawn-types'
 import { adoptedOutcome, type PtySpawnOutcome } from './spawn-outcome'
@@ -82,11 +83,9 @@ export async function runPtySpawn<State extends PtySpawnOperationState>(
   ctx.preAdoptedStablePane = args.adoptedStablePane ?? null
   ctx.paneSpawnOperation = args.paneSpawnOperation
   const replacementKey = adapter.replace ? resolveEarlyPaneSpawnReservationKey(args) : null
-  // Keep replacement authority across stopping the previous process.
-  if (replacementKey) {
-    ctx.paneSpawnReservation = await reserveIdlePaneSpawn(replacementKey)
-    ctx.paneSpawnReservationKey = replacementKey
-  }
+  const releaseRelocationAdmission = args.worktreeId
+    ? relocationAdmissionFence.holdTerminal(args.worktreeId)
+    : undefined
   let prepared = false
   const finish = (outcome: PtySpawnOutcome) => {
     ctx.paneSpawnOperation?.acquisition?.settle(outcome)
@@ -241,6 +240,11 @@ export async function runPtySpawn<State extends PtySpawnOperationState>(
     return complete(operation)
   }
   try {
+    // Keep replacement authority across stopping the previous process.
+    if (replacementKey) {
+      ctx.paneSpawnReservation = await reserveIdlePaneSpawn(replacementKey)
+      ctx.paneSpawnReservationKey = replacementKey
+    }
     if (adapter.replace) {
       await adapter.replace()
     }
@@ -272,5 +276,6 @@ export async function runPtySpawn<State extends PtySpawnOperationState>(
     cancelRegistration(ctx)
     ctx.releaseWorktreeSpawn?.()
     ctx.finishTerminalInstall()
+    releaseRelocationAdmission?.()
   }
 }
