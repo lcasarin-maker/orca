@@ -267,9 +267,10 @@ function historyPage(
   const { groups, submissions } = admitted.oversized
     ? {
         groups: [
-          admitted.groups[0]!.map((header) =>
-            oversizedHistoryItem(readJournalDomainHistoryEnvelope(db, prefix, header.itemId))
-          )
+          admitted.groups[0]!.map((header) => {
+            const { item, metadata } = readJournalDomainHistoryEnvelope(db, prefix, header.itemId)
+            return oversizedHistoryItem(item, metadata)
+          })
         ],
         submissions: itemSubmissions(
           db,

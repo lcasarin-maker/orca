@@ -199,17 +199,26 @@ export function readJournalDomainHistoryEnvelope(
   db: Database.Database,
   prefix: readonly [string, string],
   itemId: string
-): AgentJournalRenderItem {
+): {
+  item: Omit<AgentJournalRenderItem, 'body'>
+  metadata: { originalBytes: number; typedByOmitted: true }
+} {
   const row = db
-    .prepare(`SELECT placement_json AS envelope,revision,sequence,sequence_index FROM journal_items
+    .prepare(`SELECT placement_json AS envelope,revision,sequence,sequence_index,
+      octet_length(payload_json) AS original_bytes FROM journal_items
       WHERE session_id=? AND epoch=? AND item_id=?`)
     .get(...prefix, itemId)!
-  // The placeholder replaces the omitted body.
   return {
-    ...JSON.parse(String(row.envelope)),
-    revision: Number(row.revision),
-    sequence: Number(row.sequence),
-    sequenceIndex: Number(row.sequence_index)
+    item: {
+      ...JSON.parse(String(row.envelope)),
+      revision: Number(row.revision),
+      sequence: Number(row.sequence),
+      sequenceIndex: Number(row.sequence_index)
+    },
+    metadata: {
+      originalBytes: Number(row.original_bytes),
+      typedByOmitted: true
+    }
   }
 }
 
