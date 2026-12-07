@@ -1,3 +1,4 @@
+import { assertAutomationRelocationAdmitted } from './automation-relocation-admission'
 import { retainAutomationReselectionContexts } from './automation-host-reselection'
 import { getRepoSshConnectionId } from '../../../shared/execution-host/execution-host'
 import type { Repo } from '../../../shared/repository/repo-types'
@@ -107,6 +108,11 @@ export function mergeAutomationUpdate(
   updates: AutomationUpdateInput,
   options?: AutomationUpdatePreconditions & { resolvedRepo?: Repo }
 ): Automation {
+  assertAutomationRelocationAdmitted(current)
+  assertAutomationRelocationAdmitted({
+    workspaceId: updates.workspaceId,
+    runContext: updates.runContext
+  })
   const projectionContext = automationProjectionContext(
     operations.state,
     operations.storageAuthority,

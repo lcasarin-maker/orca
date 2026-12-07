@@ -272,11 +272,17 @@ export abstract class OrcaRuntimeWithPreservedBranchCleanup extends RuntimeAgent
     invalidateResolvedWorktrees: () => this.invalidateResolvedWorktreeCache(),
     invalidateWorktreeScan: (repoId) => this.invalidateWorktreeScanCacheForRepo(repoId),
     notifyReposChanged: () => this.notifyReposChanged(),
+    notifyWorktreeFolderRenamed: (...args) => this.notifyWorktreeFolderRenamed(...args),
     countLiveTerminalsForRepo: (repo) =>
       countRepoTerminalsNotKnownExited(repo, this.ptysById.values(), (ptyId) =>
         this.isPtyKnownExited(ptyId)
-      )
+      ),
+    getOrchestrationDb: () => this.getOrchestrationDb(),
+    openAgentSessionRecordStore: () => this.openAgentSessionRecordStore()
   })
+
+  initializeRelocationIntents = (): Promise<void> =>
+    this.projectHostSetups.whenRelocationIntentsReady()
 
   protected readonly projectGroups = new RuntimeProjectGroupController({
     finishFolderCreation: (...args) => this.finishGroupFolderCreation(...args),

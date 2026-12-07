@@ -1,3 +1,4 @@
+import { relocationAdmissionFence } from '../../relocation-admission-fence'
 import type { RemoteDispatchAttachmentRow } from '../db/orchestration-records'
 import { OrchestrationError } from '../orchestration-error'
 import { isEquivalentPaneKey } from '../db/pane-key-match'
@@ -19,6 +20,7 @@ export function prepareRemoteAttachmentAuthority(
 ): void {
   this.db.exec('BEGIN IMMEDIATE')
   try {
+    relocationAdmissionFence.assertAdmitted(params.worktreeId)
     const attachment = this.getRemoteDispatchAttachment(params.dispatchId)
     if (!attachment || attachment.state !== 'starting') {
       throw new OrchestrationError(

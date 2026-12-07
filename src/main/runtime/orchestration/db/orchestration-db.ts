@@ -28,6 +28,7 @@ import { UNRELEASED_MINTED_WORKER_TERMINAL_SQL } from './worker-terminal/worker-
 
 class OrchestrationDbCore {
   readonly crewChanges = new CrewChanges()
+  readonly dbPath: string
   db: Database.Database
 
   // Cache Dispatch emptiness to skip per-terminal queries on 16ms graph ticks for users without orchestration.
@@ -55,6 +56,7 @@ class OrchestrationDbCore {
   workerAutoReleaseEnabled: (() => boolean) | undefined
 
   constructor(dbPath: (string & {}) | ':memory:') {
+    this.dbPath = dbPath
     this.db = new Database(dbPath)
     // First, so opening beside another connection's checkpoint waits rather than failing.
     this.db.pragma('busy_timeout = 5000')

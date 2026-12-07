@@ -11,15 +11,27 @@ export type OrchestrationReads = {
 
 export type OrchestrationReadName = keyof OrchestrationReads
 
-export type OrchestrationReaderRequest = {
-  [K in OrchestrationReadName]: {
-    id: number
-    /** The orchestration database file; main opens and migrates it first. */
-    path: string
-    read: K
-    args: OrchestrationReads[K]['args']
-  }
-}[OrchestrationReadName]
+export type OrchestrationRelocationOp = 'assertNoLiveWorkers' | 'relocate'
+
+export type OrchestrationRelocationRequest = {
+  id: number
+  /** The orchestration database file; main opens and migrates it first. */
+  path: string
+  read: 'relocateOrchestration'
+  args: { op: OrchestrationRelocationOp; entries: [string, string][] }
+}
+
+export type OrchestrationReaderRequest =
+  | {
+      [K in OrchestrationReadName]: {
+        id: number
+        /** The orchestration database file; main opens and migrates it first. */
+        path: string
+        read: K
+        args: OrchestrationReads[K]['args']
+      }
+    }[OrchestrationReadName]
+  | OrchestrationRelocationRequest
 
 export type OrchestrationReaderResponse =
   | { id: number; ok: true; value: unknown }

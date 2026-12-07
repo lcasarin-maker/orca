@@ -194,6 +194,7 @@ export async function activateBackendRuntime(
       }
     }
   })
+  await runtime.initializeRelocationIntents()
   profileShutdown.paneGrids = runtime
   profileShutdown.paintLedger = runtime
   runtime.beginStructuredAgentSessionStartupOpen(chatJournal.maintenanceAfter, chatJournal.open)

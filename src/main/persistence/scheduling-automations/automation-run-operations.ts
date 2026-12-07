@@ -1,3 +1,4 @@
+import { assertAutomationRelocationAdmitted } from './automation-relocation-admission'
 import { randomUUID } from 'node:crypto'
 import { isFinalAutomationRunStatus } from '../../../shared/automations/history/automation-run'
 import { normalizeSetupSkippedContent } from './automation-setup-skipped-content'
@@ -92,6 +93,7 @@ export function createAutomationRun(
   // Chosen ahead when something must name the run before it exists.
   id: string = randomUUID()
 ): AutomationRun {
+  assertAutomationRelocationAdmitted(automation)
   // An event run is keyed by its source event; others by their occurrence.
   const existing = (operations.state.automationRuns ?? []).find(
     (run) =>
@@ -214,6 +216,8 @@ export function updateAutomationRun(
   }
   const now = Date.now()
   const previous = operations.state.automationRuns[index]
+  assertAutomationRelocationAdmitted(previous)
+  assertAutomationRelocationAdmitted({ workspaceId: result.workspaceId })
   const { errorCode: _code, errorParams: _params, ...current } = previous
   const workspaceId = result.workspaceId ?? current.workspaceId
   const workspaceDisplayName = Object.hasOwn(result, 'workspaceDisplayName')

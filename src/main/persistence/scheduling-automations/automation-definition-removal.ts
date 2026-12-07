@@ -1,3 +1,4 @@
+import { assertAutomationRelocationAdmitted } from './automation-relocation-admission'
 import { invalidateLocalWorktreeMetadataPruneInputs } from '../../workspaces/catalog/local-worktree-metadata-prune-gate'
 import {
   assertAutomationOwnerFence,
@@ -13,6 +14,7 @@ export function deleteAutomation(
 ): void {
   const automation = (operations.state.automations ?? []).find((entry) => entry.id === id)
   if (automation) {
+    assertAutomationRelocationAdmitted(automation)
     assertAutomationOwnerFence({
       automation,
       expectedOwner: options?.expectedOwner,

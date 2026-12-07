@@ -1,3 +1,4 @@
+import { assertAutomationRelocationAdmitted } from './automation-relocation-admission'
 import { automationCreateIdentity } from './automation-create-identity'
 import { getRepoSshConnectionId } from '../../../shared/execution-host/execution-host'
 import type { Repo } from '../../../shared/repository/repo-types'
@@ -77,6 +78,7 @@ export function createAutomation(
     options?.resolvedRepo
   )
   const now = Date.now()
+  assertAutomationRelocationAdmitted(input)
   const workspaceId = input.workspaceMode === 'existing' ? (input.workspaceId ?? null) : null
   const workspaceSshPin = automationWorkspaceSshPin(operations.state, workspaceId)
   // v1 bots live on this computer and have no project to derive a host from.

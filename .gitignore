@@ -108,6 +108,7 @@ docs/**
 !docs/agents-md-refs/**
 !docs/agent-skill-sharing-implementation-checklist.md
 !docs/mobile-terminal-shortcut-bar.md
+!docs/relocation-intent-recovery.md
 
 .stably/*
 !.stably/docs/
