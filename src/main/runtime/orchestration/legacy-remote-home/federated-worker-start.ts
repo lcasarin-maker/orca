@@ -1,3 +1,4 @@
+import { scrubWorkerStartText } from '../../rpc/methods/orchestration/worker/start/worker-start-denial'
 import type { FederatedWorkerStartRequest } from './federated-worker-start-request'
 import { isTuiAgent } from '../../../../shared/agent-launch/catalog/tui-agent-config'
 import type { RuntimeStatus } from '../../../../shared/remote-runtime/session-graph/runtime-session-contracts'
@@ -18,16 +19,19 @@ import {
   createPendingWorkerLaunchReceipt,
   resolveFederatedWorkerLaunchReceipt
 } from '../../rpc/methods/orchestration/worker/start/launch/worker-launch-preferences'
-import { validateFederatedWorkerStartPlacement } from '../../rpc/methods/orchestration/worker/start/launch/worker-start-validation'
+import {
+  assertFederatedWorkerStartTimeout,
+  validateFederatedWorkerStartPlacement
+} from '../../rpc/methods/orchestration/worker/start/launch/worker-start-validation'
 import { resolveFederatedWorkerStartBudgets } from '../../rpc/methods/orchestration/worker/start/launch/worker-start-budgets'
 import { resolveDispatchCreator } from '../../rpc/methods/orchestration/runs/dispatch-creator'
 import {
   isReadyRemoteFederatedWorkerStartReceipt,
   parseRemoteFederatedWorkerStartReceipt
 } from './federated-attach-receipt'
-import { isWorkerStartTimeoutWithinTimerLimit } from '../../../../shared/orchestration/orchestration-timing-budgets'
 import {
   federatedFailedReceipt,
+  remoteWorkerStartDenial,
   federatedUnknownReceipt,
   isKnownRemoteStartFailure
 } from './federated-worker-start-receipts'
@@ -45,12 +49,7 @@ import {
 export async function startFederatedWorker(args: FederatedWorkerStartRequest): Promise<unknown> {
   const { params, runtime, db, task, orchestrationMutation } = args
   const recordStart = prepareWorkerStartCard(runtime, args.callerSession)
-  if (!isWorkerStartTimeoutWithinTimerLimit(params.timeoutMs)) {
-    throw new OrchestrationError(
-      'invalid_argument',
-      '--timeout-ms is too large for worker-start transport grace; the derived timeout must fit within the timer limit.'
-    )
-  }
+  assertFederatedWorkerStartTimeout(params.timeoutMs)
   if (!orchestrationMutation) {
     throw new OrchestrationError(
       'invalid_argument',
@@ -264,7 +263,9 @@ export async function startFederatedWorker(args: FederatedWorkerStartRequest): P
       const worker = db.markWorkerStartUnknown(
         started.dispatch.id,
         remote.failedStage ?? 'remote_attach',
-        remote.lastError ?? 'The worker server reported an unknown start outcome.'
+        scrubWorkerStartText(
+          remote.lastError ?? 'The worker server reported an unknown start outcome.'
+        )
       )
       recordStarted(false)
       return federatedUnknownReceipt(worker, taskForRemote.id, server.name, launch)
@@ -272,7 +273,7 @@ export async function startFederatedWorker(args: FederatedWorkerStartRequest): P
       const worker = db.failWorkerStart(
         started.dispatch.id,
         remote.failedStage ?? 'remote_attach',
-        remote.lastError ?? `The worker server returned ${remote.state}.`
+        scrubWorkerStartText(remote.lastError ?? `The worker server returned ${remote.state}.`)
       )
       reportFailedWorkerStart(db, worker, (handle, type) =>
         runtime.notifyMessageArrived(handle, type)
@@ -280,12 +281,13 @@ export async function startFederatedWorker(args: FederatedWorkerStartRequest): P
       return federatedFailedReceipt(worker, { runId, taskId: taskForRemote.id }, server, {
         setup: remote.setup,
         launch,
+        ...remoteWorkerStartDenial(remote),
         effects: remote.effects,
         residualResources: remote.residualResources
       })
     }
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
+    const reason = scrubWorkerStartText(error instanceof Error ? error.message : String(error))
     if (error instanceof OrchestrationError && isKnownRemoteStartFailure(error.code)) {
       const worker = db.failWorkerStart(started.dispatch.id, 'remote_attach', reason)
       reportFailedWorkerStart(db, worker, (handle, type) =>

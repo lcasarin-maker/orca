@@ -14,6 +14,8 @@ export type WorkerStartReceipt = {
   dispatchId: string
   state: string
   failedStage?: string
+  blockedReason?: string
+  blockedBy?: { event: string; pluginKey: string; reason: string }
   lastError?: string
   warning?: string
   effects?: unknown[]
@@ -48,6 +50,12 @@ export function formatWorkerStart(value: WorkerStartReceipt): string {
   const workspace = createdWorkspaceName(value.effects)
   if (workspace) {
     lines.push(`Created workspace: ${workspace}`)
+  }
+  if (value.blockedReason) {
+    lines.push(`Blocked reason: ${value.blockedReason}`)
+  }
+  if (value.blockedBy) {
+    lines.push(`Blocked by: ${JSON.stringify(value.blockedBy)}`)
   }
   if (value.lastError) {
     lines.push(`${value.failedStage ?? 'start'}: ${value.lastError}`)
